@@ -23715,9 +23715,24 @@ struct SceneViewExtensionAnalyzer {
                 reinterpret_cast<uintptr_t>(last_command), pending != cmd_frame_counts.end(),
                 pending != cmd_frame_counts.end() ? pending->second : 0, frame_count, vr->is_native_stereo_fix_enabled());
         }
+        const auto pending_before = cmd_frame_counts.find(last_command);
+        const bool same_frame_duplicate =
+            pending_before != cmd_frame_counts.end() && pending_before->second == frame_count;
         cmd_frame_counts[last_command] = frame_count;
 
         if (original_vtables.contains(last_command) || *(void**)last_command == new_vtable.data()) {
+            if (shf_is_current_game() && same_frame_duplicate) {
+                // Silver Palace's Native Stereo Fix renders the primary/secondary families from
+                // two view-family callbacks in the same engine frame. Both callbacks target the
+                // same pending RHI root command; the first one already installed the hook and
+                // updated its frame count. This is expected, not a missed frame.
+                SPDLOG_INFO_EVERY_N_SEC(
+                    30,
+                    "[SHf][RHI] Reusing the already-hooked RHI command for a second same-frame callback (frame_count={})",
+                    frame_count);
+                return;
+            }
+
             static auto last_log_time = std::chrono::high_resolution_clock::time_point{};
             static uint64_t suppressed_count = 0;
             const auto now = std::chrono::high_resolution_clock::now();
