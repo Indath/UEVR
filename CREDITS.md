@@ -20,6 +20,7 @@ This repository is an unofficial community fork. It keeps the original upstream 
 
 - **Indath** — maintainer of this fork
   - https://github.com/Indath
+  - Fork: https://github.com/Indath/UEVR (branch `ue57performance`)
   - Silver Palace (`SilverPalaceClient-Win64-Shipping`) compatibility fixes, the Native Stereo Fix
     frozen-frame mirror for 2D UI screens, the OpenXR pose-prediction display-time alignment, build
     helper scripts, and the diagnostic write-up in `docs/silver-palace-left-eye-freeze.md`.
