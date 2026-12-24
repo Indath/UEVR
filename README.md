@@ -2,6 +2,27 @@
 
 Universal Unreal Engine VR Mod (4/5)
 
+## Fork notice & attribution
+
+This is an **unofficial community fork** of [praydog/UEVR](https://github.com/praydog/UEVR) based on the
+[joeyhodge/UEVR `ue57performance` branch](https://github.com/joeyhodge/UEVR) and the matching
+[joeyhodge/UESDK](https://github.com/joeyhodge/UESDK) submodule.
+
+- **Originator / original author:** praydog — [praydog/UEVR](https://github.com/praydog/UEVR).
+  The upstream `LICENSE` (`Copyright (c) 2022-2025 praydog. All rights reserved.`) is preserved unchanged.
+  This fork grants no additional rights and remains subject to the upstream terms.
+- **Base fork:** joeyhodge — [joeyhodge/UEVR](https://github.com/joeyhodge/UEVR) (`ue57performance`).
+- **This fork maintained by:** Indath — [github.com/Indath](https://github.com/Indath).
+  Adds Silver Palace (`SilverPalaceClient-Win64-Shipping`) compatibility work: Native Stereo Fix
+  frozen-frame mirroring for 2D UI/cutscene screens, OpenXR pose-prediction display-time alignment, build
+  helper scripts and notes in `docs/silver-palace-left-eye-freeze.md`.
+- **Optional runtime diagnostics tooling:** integrates with **UEVR-MCP** by **elliotttate** —
+  [elliotttate/uevr-mcp](https://github.com/elliotttate/uevr-mcp). `uevr_mcp.dll` / `UevrMcpServer.exe` are
+  not included in this repository and remain under UEVR-MCP's own terms. See `CREDITS.md`.
+
+When building from a clean clone, also apply the UESDK patch carried in
+`patches/uesdk-silver-palace.patch` (see `CREDITS.md` / `COMPILING.md`).
+
 ## Supported Engine Versions
 
 4.8 - 5.9
