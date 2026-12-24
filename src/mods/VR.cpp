@@ -4433,6 +4433,7 @@ nlohmann::json VR::get_support_diagnostics() {
             {"last_image_age_frames", ui ? nlohmann::json(ui->last_ui_image_age_frames) : nlohmann::json(nullptr)},
             {"note", "Ages belong to the last telemetry sample, not necessarily this export; zero samples means unavailable."}}},
         {"native_fix_same_pass", is_native_stereo_fix_same_pass_enabled()},
+        {"native_fix_mirror_frozen_ui", is_native_stereo_fix_mirror_frozen_ui_enabled()},
         {"native_fix_preserve_secondary_pass", is_native_stereo_fix_preserve_secondary_pass_enabled()},
     };
     if (m_fake_stereo_hook != nullptr) {
@@ -8943,6 +8944,11 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
             } else {
                 m_native_stereo_fix_same_pass->draw("Use Same Stereo Pass");
             }
+            m_native_stereo_fix_mirror_frozen_ui->draw("Mirror Frozen Frame During UI Screens (Silver Palace)");
+            ImGui::TextWrapped(
+                "Active with Use Same Stereo Pass. During the 2D UI/cutscene screens where the game pauses the "
+                "stereo scene target, both eyes show the same frozen frame (with the UI quad unchanged) instead of "
+                "one frozen and one live eye. Turn off to restore the previous mixed-eye behavior.");
             m_native_stereo_fix_preserve_secondary_pass->draw("Preserve Secondary Pass on UE5.5+");
             if (stalker2_native_fix_requires_same_pass_cached()) {
                 m_stalker2_native_pair_experiment->draw("Experimental Stalker 2 Exact Native Pair");

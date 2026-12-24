@@ -1437,6 +1437,7 @@ VRRuntime::Error OpenXR::synchronize_frame(std::optional<uint32_t> frame_count, 
         }
 
         this->frame_state = local_frame_state;
+        this->last_wait_display_time = local_frame_state.predictedDisplayTime;
 
         // Initialize all the existing frame states if they aren't already so we don't get some random error when calling xrEndFrame
         for (auto& pipeline_state : this->pipeline_states) {
@@ -1637,15 +1638,51 @@ VRRuntime::Error OpenXR::update_poses(bool from_view_extensions, uint32_t frame_
     // before xrWaitFrame has finished on the previous frame
     // This is usually the case *most* of the time, but sometimes the game thread will
     // actually execute after xrWaitFrame has finished, so we don't need to adjust the frame state
-    if (pipeline_state.prev_frame_count + 1 < frame_count) {
+    XrFrameState pose_frame_state = pipeline_state.frame_state;
+    bool pose_aligned_to_current_wait = false;
+    if (!this->is_everspace2_coherent_submit_active() &&
+        this->frame_synced &&
+        this->last_wait_display_time > 1000 &&
+        pipeline_state.frame_state.predictedDisplayTime > 1000 &&
+        this->last_wait_display_time != pipeline_state.frame_state.predictedDisplayTime)
+    {
+        const auto period = pipeline_state.frame_state.predictedDisplayPeriod > 0
+            ? pipeline_state.frame_state.predictedDisplayPeriod
+            : this->frame_state.predictedDisplayPeriod;
+        const auto sane_period = period > 0 && period < 1000000000;
+        const auto pipelined_display_time = pipeline_state.frame_state.predictedDisplayTime;
+        const auto delta = this->last_wait_display_time - pipelined_display_time;
+        const auto abs_delta = delta >= 0 ? delta : -delta;
+        const auto max_delta = sane_period
+            ? static_cast<XrDuration>(period) * 16
+            : static_cast<XrDuration>(250'000'000);
+        const auto last_wait_age = std::chrono::steady_clock::now() - this->last_successful_wait_frame;
+        if (sane_period && abs_delta <= max_delta && last_wait_age <= std::chrono::milliseconds(250)) {
+            // end_frame retimes the submitted displayTime to the current wait frame; locate
+            // poses against that same time instead of a stale pipelined frame state.
+            pose_frame_state = this->frame_state;
+            pose_frame_state.predictedDisplayTime = this->last_wait_display_time;
+            pipeline_state.frame_state = pose_frame_state;
+            pose_aligned_to_current_wait = true;
+            SPDLOG_INFO_EVERY_N_SEC(
+                10,
+                "[OpenXR] Predicting poses against the current wait frame displayTime {} instead of pipelined {} (delta={})",
+                this->last_wait_display_time,
+                pipelined_display_time,
+                delta);
+        }
+    }
+
+    if (!pose_aligned_to_current_wait && pipeline_state.prev_frame_count + 1 < frame_count) {
         // Update the main frame state's predicted display time because it's possible that
         // the game thread can run multiple times before xrWaitFrame has finished
         // So maybe we will end up predicting more than one period ahead at times
         this->frame_state.predictedDisplayTime += this->frame_state.predictedDisplayPeriod;
         pipeline_state.frame_state = this->frame_state;
+        pose_frame_state = pipeline_state.frame_state;
     }
 
-    const auto display_time = pipeline_state.frame_state.predictedDisplayTime + (XrDuration)(pipeline_state.frame_state.predictedDisplayPeriod * this->prediction_scale);
+    const auto display_time = pose_frame_state.predictedDisplayTime + (XrDuration)(pose_frame_state.predictedDisplayPeriod * this->prediction_scale);
 
     XrViewLocateInfo view_locate_info{XR_TYPE_VIEW_LOCATE_INFO};
     view_locate_info.viewConfigurationType = this->view_config;
@@ -4038,8 +4075,13 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
             }
 
             projection_layer_views[i].type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
-            projection_layer_views[i].pose = stalker_pair ? stalker_pair->views[i].pose : pipelined_stage_views[i].pose;
-            projection_layer_views[i].fov = stalker_pair ? stalker_pair->views[i].fov : pipelined_stage_views[i].fov;
+            if (mirror_right_view_to_left && i == 1 && !projection_layer_views.empty()) {
+                projection_layer_views[i].pose = projection_layer_views[0].pose;
+                projection_layer_views[i].fov = projection_layer_views[0].fov;
+            } else {
+                projection_layer_views[i].pose = stalker_pair ? stalker_pair->views[i].pose : pipelined_stage_views[i].pose;
+                projection_layer_views[i].fov = stalker_pair ? stalker_pair->views[i].fov : pipelined_stage_views[i].fov;
+            }
             projection_layer_views[i].subImage.swapchain = swapchain->handle;
             projection_layer_views[i].subImage.imageArrayIndex = has_native_stereo_array ? (uint32_t)i : 0;
 
@@ -4146,8 +4188,21 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
         );
     }
 
+    XrTime end_display_time = pipelined_frame_state.predictedDisplayTime != 0 ? pipelined_frame_state.predictedDisplayTime : this->frame_state.predictedDisplayTime;
+    const auto current_wait_display_time = this->last_wait_display_time > 1000 ? this->last_wait_display_time : this->frame_state.predictedDisplayTime;
+
+    if (!this->is_everspace2_coherent_submit_active() && current_wait_display_time > 1000 && end_display_time != current_wait_display_time) {
+        SPDLOG_INFO_EVERY_N_SEC(
+            10,
+            "[OpenXR] Retiming xrEndFrame displayTime from pipelined {} to current wait frame {} (delta={})",
+            end_display_time,
+            current_wait_display_time,
+            current_wait_display_time - end_display_time);
+        end_display_time = current_wait_display_time;
+    }
+
     XrFrameEndInfo frame_end_info{XR_TYPE_FRAME_END_INFO};
-    frame_end_info.displayTime = pipelined_frame_state.predictedDisplayTime != 0 ? pipelined_frame_state.predictedDisplayTime : this->frame_state.predictedDisplayTime;
+    frame_end_info.displayTime = end_display_time;
     frame_end_info.environmentBlendMode = this->blend_mode;
     frame_end_info.layerCount = (uint32_t)layers.size();
     frame_end_info.layers = layers.data();

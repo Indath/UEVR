@@ -598,16 +598,20 @@ void CommandContext::copy_region_stereo(ID3D12Resource* srcleft, ID3D12Resource*
         return;
     }
 
-    // Transition states to copy source / dest.
-    D3D12_RESOURCE_BARRIER barriers[3]
-    {
-        { D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_FLAG_NONE, {srcleft, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, left_state, D3D12_RESOURCE_STATE_COPY_SOURCE} },
-        { D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_FLAG_NONE, {srcright, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, right_state, D3D12_RESOURCE_STATE_COPY_SOURCE} },
-        { D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_FLAG_NONE, {dst, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, dst_state, D3D12_RESOURCE_STATE_COPY_DEST} }
-    };
-    
-    record_barriers("VR::CommandContext::copy_region_stereo/ToCopy", 3, barriers);
-    this->cmd_list->ResourceBarrier(3, barriers);
+    // Transition states to copy source / dest. A mirrored composition can
+    // legitimately copy the same live capture into both eye regions; never
+    // emit two conflicting transitions for the same source resource.
+    const bool shared_source = srcleft == srcright;
+    D3D12_RESOURCE_BARRIER barriers[3]{};
+    UINT barrier_count = 0;
+    barriers[barrier_count++] = { D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_FLAG_NONE, {srcleft, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, left_state, D3D12_RESOURCE_STATE_COPY_SOURCE} };
+    if (!shared_source) {
+        barriers[barrier_count++] = { D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_FLAG_NONE, {srcright, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, right_state, D3D12_RESOURCE_STATE_COPY_SOURCE} };
+    }
+    barriers[barrier_count++] = { D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_FLAG_NONE, {dst, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, dst_state, D3D12_RESOURCE_STATE_COPY_DEST} };
+
+    record_barriers("VR::CommandContext::copy_region_stereo/ToCopy", barrier_count, barriers);
+    this->cmd_list->ResourceBarrier(barrier_count, barriers);
 
     // Copy left half
     D3D12_TEXTURE_COPY_LOCATION src_loc_left = { srcleft, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, 0 };
@@ -621,12 +625,15 @@ void CommandContext::copy_region_stereo(ID3D12Resource* srcleft, ID3D12Resource*
     this->cmd_list->CopyTextureRegion(&dst_loc, dstright_x, dstright_y, dstright_z, &src_loc_right, srcright_box);
 
     // Transition states back to original.
-    barriers[0] = { D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_FLAG_NONE, {srcleft, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_SOURCE, left_state} };
-    barriers[1] = { D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_FLAG_NONE, {srcright, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_SOURCE, right_state} };
-    barriers[2] = { D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_FLAG_NONE, {dst, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, dst_state} };
+    barrier_count = 0;
+    barriers[barrier_count++] = { D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_FLAG_NONE, {srcleft, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_SOURCE, left_state} };
+    if (!shared_source) {
+        barriers[barrier_count++] = { D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_FLAG_NONE, {srcright, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_SOURCE, right_state} };
+    }
+    barriers[barrier_count++] = { D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_FLAG_NONE, {dst, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, dst_state} };
 
-    record_barriers("VR::CommandContext::copy_region_stereo/Restore", 3, barriers);
-    this->cmd_list->ResourceBarrier(3, barriers);
+    record_barriers("VR::CommandContext::copy_region_stereo/Restore", barrier_count, barriers);
+    this->cmd_list->ResourceBarrier(barrier_count, barriers);
 
     this->has_commands = true;
 }

@@ -11,9 +11,12 @@
 #include <algorithm>
 #include <array>
 #include <DirectXMath.h>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <mutex>
 #include <sstream>
+#include <string>
 #include <unordered_set>
 
 #include "Framework.hpp"
@@ -420,6 +423,15 @@ bool is_deadzone_rogue_current_game() {
     static const bool result = []() {
         const auto exe_path = utility::get_module_pathw(utility::get_executable());
         return exe_path && exe_path->find(L"DeadzoneSteam-Win64-Shipping") != std::wstring::npos;
+    }();
+
+    return result;
+}
+
+bool is_silver_palace_current_game() {
+    static const bool result = []() {
+        const auto exe_path = utility::get_module_pathw(utility::get_executable());
+        return exe_path && exe_path->find(L"SilverPalaceClient") != std::wstring::npos;
     }();
 
     return result;
@@ -2730,6 +2742,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
     }
 
     const auto ui_invert_alpha = vr->get_overlay_component().get_ui_invert_alpha();
+    const bool hide_game_ui = vr->get_overlay_component().get_hide_game_ui();
 
     // Update the UI overlay.
     auto runtime = vr->get_runtime();
@@ -3803,12 +3816,52 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                 left_src_box, right_src_box, left_width, *nascar25_native_copy_states,
                 uevr::nascar::title25::NativeCopyLayout::double_wide);
         } else {
+            const bool freeze_mirror =
+                native_stereo_packet->silver_aux_ui_family_active &&
+                native_stereo_packet->left_source_matches_adopted;
+            const bool packed_right_half =
+                !freeze_mirror &&
+                native_stereo_packet->right_eye_from_main_target_right_half &&
+                native_stereo_packet->left_source_matches_adopted;
+            const bool mirror_live_capture =
+                !freeze_mirror && !packed_right_half &&
+                !native_stereo_packet->left_source_matches_adopted &&
+                right_width != 0 && right_height != 0 &&
+                right_width <= left_width && right_height <= left_height;
+            if (mirror_live_capture) {
+                SPDLOG_INFO_EVERY_N_SEC(
+                    2,
+                    "[NativeStereoFix][D3D12] Adopted left scene source is stale while the live FSceneViewport target is active; mirroring the live right-eye capture into both eyes");
+            }
+            if (freeze_mirror) {
+                SPDLOG_INFO_EVERY_N_SEC(10, "[SilverPalace][NativeStereoFix][D3D12] Mirroring the frozen left-eye frame into both eyes during the UI screen");
+            }
+            ID3D12Resource* const left_copy_source =
+                mirror_live_capture ? right_source.Get() : left_source.Get();
+            D3D12_BOX* const left_copy_box =
+                mirror_live_capture ? &right_src_box : &left_src_box;
+            const auto left_copy_state =
+                mirror_live_capture ? D3D12_RESOURCE_STATE_RENDER_TARGET : left_source_state;
+            D3D12_BOX packed_right_src_box{
+                .left = left_width,
+                .top = 0,
+                .front = 0,
+                .right = left_width * 2,
+                .bottom = left_height,
+                .back = 1
+            };
+            ID3D12Resource* const right_copy_source =
+                (freeze_mirror || packed_right_half) ? left_source.Get() : right_source.Get();
+            D3D12_BOX* const right_copy_box =
+                freeze_mirror ? &left_src_box : (packed_right_half ? &packed_right_src_box : &right_src_box);
+            const auto right_copy_state =
+                (freeze_mirror || packed_right_half) ? left_source_state : D3D12_RESOURCE_STATE_RENDER_TARGET;
             commands.copy_region_stereo(
-                left_source.Get(), right_source.Get(), render_target,
-                &left_src_box, &right_src_box,
+                left_copy_source, right_copy_source, render_target,
+                left_copy_box, right_copy_box,
                 0, 0, 0, left_width, 0, 0,
-                left_source_state,
-                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                left_copy_state,
+                right_copy_state,
                 D3D12_RESOURCE_STATE_RENDER_TARGET
             );
         }
@@ -4504,7 +4557,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
              dune_openvr_scene_converted)
                 ? ENGINE_SRC_COLOR : D3D12_RESOURCE_STATE_RENDER_TARGET;
 
-        if (ui_invert_alpha > 0.0f && !skip_in_place_ui_invert &&
+        if (ui_invert_alpha > 0.0f && !hide_game_ui && !skip_in_place_ui_invert &&
             active_ui_tex != &m_openvr_converted_ui &&
             active_ui_tex != nullptr && active_ui_tex->texture.Get() != nullptr && active_ui_tex->srv_heap != nullptr) {
             const std::array<float, 4> blend_factor{ 1.0f, 1.0f, 1.0f, ui_invert_alpha };
@@ -4547,8 +4600,11 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
 
         if (use_2d_screen && has_2d_screen_textures && view_game_tex.texture.Get() != nullptr && view_game_tex.srv_heap != nullptr) {
             // Clear previous frame
+            const float opaque_2d_clear_color[] = {0.0f, 0.0f, 0.0f, 1.0f};
+            const auto screen_clear_color = is_silver_palace_current_game() ? opaque_2d_clear_color : clear_color;
+
             for (auto& screen : m_2d_screen_tex) {
-                commands.clear_rtv(screen, clear_color, ENGINE_SRC_COLOR);
+                commands.clear_rtv(screen, screen_clear_color, ENGINE_SRC_COLOR);
             }
 
             const auto use_shf_flat_screen_source = is_shf_current_game();
@@ -4722,7 +4778,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                 ENGINE_SRC_COLOR
             );
 
-            if (active_ui_tex != nullptr && active_ui_tex->texture.Get() != nullptr && active_ui_tex->srv_heap != nullptr) {
+            if (!hide_game_ui && active_ui_tex != nullptr && active_ui_tex->texture.Get() != nullptr && active_ui_tex->srv_heap != nullptr) {
                 d3d12::render_srv_to_rtv(
                     m_game_batch.get(),
                     commands.cmd_list.Get(),
@@ -4759,7 +4815,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                     );
                 }
 
-                if (active_ui_tex != nullptr && active_ui_tex->texture.Get() != nullptr && active_ui_tex->srv_heap != nullptr) {
+                if (!hide_game_ui && active_ui_tex != nullptr && active_ui_tex->texture.Get() != nullptr && active_ui_tex->srv_heap != nullptr) {
                     d3d12::render_srv_to_rtv(
                         m_game_batch.get(),
                         commands.cmd_list.Get(),
@@ -5818,7 +5874,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                         right_layer.has_value(),
                         quad_layers.size());
                 }
-            } else if (!suppress_ui_copy && m_openxr.ever_acquired((uint32_t)runtimes::OpenXR::SwapchainIndex::UI)) {
+            } else if (!suppress_ui_copy && !hide_game_ui && m_openxr.ever_acquired((uint32_t)runtimes::OpenXR::SwapchainIndex::UI)) {
                 const auto slate_layer = openxr_overlay.generate_slate_layer(runtimes::OpenXR::SwapchainIndex::UI, XrEyeVisibility::XR_EYE_VISIBILITY_BOTH, ui_pose_basis_ptr);
 
                 if (slate_layer) {
@@ -5841,6 +5897,12 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
             }
 
             record_native_submit(frame_diag::Runtime::openxr, frame_diag::Stage::submit_attempt);
+            vr->m_openxr->mirror_right_view_to_left =
+                is_silver_palace_current_game() &&
+                native_stereo_packet != nullptr &&
+                native_stereo_packet->silver_aux_ui_family_active &&
+                native_stereo_packet->left_source_matches_adopted &&
+                !native_stereo_array_submit_active;
             auto result = vr->m_openxr->end_frame(
                 quad_layers,
                 !omit_native_fix_scene && scene_depth_tex.Get() != nullptr &&
@@ -5860,6 +5922,7 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                 record_native_submit(frame_diag::Runtime::openxr, frame_diag::Stage::submit_result, static_cast<int32_t>(result), 2, 1);
             }
 
+            vr->m_openxr->mirror_right_view_to_left = false;
             vr->m_openxr->needs_pose_update = true;
             vr->m_submitted = result == XR_SUCCESS;
         }

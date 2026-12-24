@@ -35,6 +35,7 @@ struct Binding;
 #include <sdk/USceneCaptureComponent2D.hpp>
 #include <sdk/UTexture.hpp>
 #include <sdk/DynamicRHI.hpp>
+#include <sdk/DiscoveryMemory.hpp>
 
 #include "IXRTrackingSystemHook.hpp"
 #include "CompatibilityPolicy.hpp"
@@ -219,6 +220,19 @@ public:
         return buffered_rt_texture_call.load(std::memory_order_acquire);
     }
     FRHITexture2D* get_buffered_rt_ui_target() const { return buffered_rt_ui_owner.get(); }
+    void set_engine_owned_ui_target(FRHITexture2D* rt, uintptr_t destroy = 0) {
+        if (rt == nullptr) {
+            buffered_rt_ui_owner.reset();
+            ui_target = nullptr;
+            return;
+        }
+
+        if (destroy != 0) {
+            buffered_rt_ui_owner = std::unique_ptr<FRHITexture2D, uevr::buffered_rt::ReleaseTexture>{rt, {destroy}};
+        }
+
+        ui_target = rt;
+    }
     std::optional<uevr::stupid_never_dies_ui::Extent> get_stupid_never_dies_ui_extent() const {
         return uevr::stupid_never_dies_ui::extent_from_key(stupid_never_dies_ui_extent.load(std::memory_order_acquire));
     }
@@ -258,6 +272,10 @@ public:
             return snapshot ? reinterpret_cast<FRHITexture2D*>(snapshot->source_texture) : nullptr;
         }
         return render_target; 
+    }
+
+    bool is_duplicate_ui_replay_disabled() const {
+        return duplicate_ui_replay_disabled.load(std::memory_order_acquire);
     }
 
     std::shared_ptr<const Everspace2D3D12SceneTargetSnapshot> get_everspace2_scene_target_snapshot() const {
@@ -431,22 +449,22 @@ protected:
 
     struct VerifiedFTexture2D {
         VerifiedFTexture2D() = default;
-        VerifiedFTexture2D(FRHITexture2D* tex) 
-            : texture{tex}
-        {
-            if (tex != nullptr) {
-                original_vtable = *(void**)tex;
-            } else {
-                original_vtable = nullptr;
-            }
+        VerifiedFTexture2D(FRHITexture2D* tex) {
+            *this = tex;
         }
 
         VerifiedFTexture2D& operator=(FRHITexture2D* tex) {
-            texture = tex;
-            if (tex != nullptr) {
-                original_vtable = *(void**)tex;
-            } else {
-                original_vtable = nullptr;
+            texture = nullptr;
+            original_vtable = nullptr;
+
+            if (tex != nullptr && !IsBadReadPtr(tex, sizeof(void*))) {
+                void* vtable{};
+                if (sdk::discovery::read_process(nullptr, reinterpret_cast<uintptr_t>(tex), &vtable, sizeof(vtable)) &&
+                    vtable != nullptr)
+                {
+                    texture = tex;
+                    original_vtable = vtable;
+                }
             }
 
             return *this;
@@ -519,6 +537,8 @@ protected:
     bool wants_depth_reallocate{false};
     bool allocate_texture_called{false}; // used to determine if the pretexture hook should go ahead
     std::atomic_bool legacy_texture_replay_failed_closed{false};
+    std::atomic_bool duplicate_ui_replay_disabled{false};
+    uintptr_t last_texture_create_callsite{0};
 
     uint32_t last_width{0};
     uint32_t last_height{0};
@@ -922,6 +942,9 @@ public:
         std::optional<uevr::openvr_pose::StereoSnapshot> stalker_openvr_pose;
         bool stalker_pose_valid{};
         uint32_t stalker_pose_frame{};
+        bool left_source_matches_adopted{true};
+        bool right_eye_from_main_target_right_half{};
+        bool silver_aux_ui_family_active{};
         // Observation only; never used to accept a packet or retime a frame.
         uevr::native_frame::ClockStamp diagnostic_clock{};
     };

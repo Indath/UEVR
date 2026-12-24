@@ -12,6 +12,7 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <cwctype>
 #include <fstream>
@@ -155,6 +156,26 @@
 
 #include "FFakeStereoRenderingHook.hpp"
 #include "CompatibilityPolicy.hpp"
+
+static std::atomic<int64_t> g_native_aux_scene_view_last_ns{0};
+
+static bool is_silver_palace_executable() {
+    static const bool result = []() {
+        const auto exe_path = utility::get_module_pathw(utility::get_executable());
+        return exe_path && exe_path->find(L"SilverPalaceClient") != std::wstring::npos;
+    }();
+    return result;
+}
+
+static bool silver_palace_aux_ui_family_active() {
+    const auto last_ns = g_native_aux_scene_view_last_ns.load(std::memory_order_acquire);
+    if (last_ns == 0) {
+        return false;
+    }
+    const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    return now_ns - last_ns < 500'000'000LL;
+}
 #include "BodycamTextureLayout.hpp"
 #include "HellraiserCaptureLayout.hpp"
 #include "BreathedgeInventoryPolicy.hpp"
@@ -196,6 +217,31 @@ bool looks_like_vtable_object(void* object);
 bool get_d3d12_resource_desc_guarded(ID3D12Resource* resource, D3D12_RESOURCE_DESC& out);
 bool get_d3d12_resource_device_guarded(ID3D12Resource* resource, ID3D12Device4** out);
 bool is_probable_d3d_native_resource(void* native);
+
+std::string format_hex_bytes(uintptr_t address, size_t length) {
+    std::string out{};
+    if (address == 0 || length == 0) {
+        return out;
+    }
+
+    out.reserve(length * 3);
+    char buf[4]{};
+
+    for (size_t i = 0; i < length; ++i) {
+        uint8_t byte{};
+        if (!sdk::discovery::read_process(nullptr, address + i, &byte, sizeof(byte))) {
+            break;
+        }
+
+        std::snprintf(buf, sizeof(buf), "%02x", byte);
+        if (i != 0) {
+            out.push_back(' ');
+        }
+        out += buf;
+    }
+
+    return out;
+}
 
 bool goweday_ue561_dx12_runtime() {
     return sdk::gears_eday::current_game() && g_framework != nullptr && g_framework->is_dx12();
@@ -18139,6 +18185,8 @@ bool FFakeStereoRenderingHook::standard_fake_stereo_hook(uintptr_t vtable) {
     const auto module_vtable_within = utility::get_module_within(vtable);
     uintptr_t first_vfunc{};
     if (!module_vtable_within || !sdk::discovery::read_slot(memory, vtable, 0, first_vfunc)) {
+        SPDLOG_ERROR("[FFakeStereoRendering] Rejecting stereo vtable {:x}: module={} slot0={:x}",
+            vtable, module_vtable_within.has_value(), first_vfunc);
         diagnostic.reason = "invalid_vtable_or_first_entry";
         return false;
     }
@@ -21169,6 +21217,10 @@ void FFakeStereoRenderingHook::try_adopt_scene_viewport_render_target(sdk::FView
         return;
     }
 
+    const bool engine_owned_scene_adoption =
+        rtm->is_duplicate_ui_replay_disabled();
+    allow_scene_viewport_rt_adoption |= engine_owned_scene_adoption;
+
     const bool is_ue58_post_draw =
         ue58_viewport_adoption &&
         source != nullptr &&
@@ -21234,7 +21286,6 @@ void FFakeStereoRenderingHook::try_adopt_scene_viewport_render_target(sdk::FView
         std::strcmp(source, "UGameViewportClient::Draw viewport") == 0;
     const bool is_bodycam_viewport_refresh = bodycam_ue554_dx12_viewport_adoption;
     const bool is_stalker2_viewport_refresh = stalker2_ue55_synced_viewport_adoption;
-
     if (!everspace2_direct_observation &&
         current_target != nullptr &&
         !is_dune_viewport_refresh &&
@@ -21593,7 +21644,11 @@ void FFakeStereoRenderingHook::try_adopt_scene_viewport_render_target(sdk::FView
         }
 
         if (native_resource != nullptr && !IsBadReadPtr(native_resource, sizeof(void*))) {
-            desc = native_resource->GetDesc();
+            if (!is_probable_d3d_native_resource(native_resource) ||
+                !get_d3d12_resource_desc_guarded(native_resource, desc)) {
+                SPDLOG_WARNING_EVERY_N_SEC(2, "{} Rejected FSceneViewport render target from {} because the D3D12 resource desc could not be validated", log_prefix, source_name);
+                return;
+            }
         }
     }
 
@@ -21661,7 +21716,8 @@ void FFakeStereoRenderingHook::try_adopt_scene_viewport_render_target(sdk::FView
         sw_zero_company_ue56_dx12_viewport_adoption ||
         bodycam_ue554_dx12_viewport_adoption ||
         goweday_viewport_adoption || ffrs_viewport_adoption ||
-        stalker2_ue55_synced_viewport_adoption)
+        stalker2_ue55_synced_viewport_adoption ||
+        engine_owned_scene_adoption)
     {
         // Dead Island keeps its engine-owned side-by-side target in Synced
         // Sequential. Only Naruto transitions to a single-eye source in AFR.
@@ -21918,7 +21974,40 @@ void FFakeStereoRenderingHook::try_adopt_scene_viewport_render_target(sdk::FView
         return;
     }
 
+    if (engine_owned_scene_adoption) {
+        SPDLOG_INFO(
+            "[EngineOwned][RT] Adopting validated FSceneViewport target {:x} native={:x} [{}x{} fmt={}] from {} after duplicate UI replay failed closed",
+            (uintptr_t)candidate,
+            (uintptr_t)native_resource_identity,
+            native_width,
+            native_height,
+            native_format,
+            source_name);
+        FRHITexture2D::set_vtable(*reinterpret_cast<void**>(candidate));
+    }
+
     rtm->set_render_target(candidate);
+
+    if (engine_owned_scene_adoption) {
+        static uint32_t last_adopted_width{};
+        static uint32_t last_adopted_height{};
+        const bool had_previous = last_adopted_width != 0 && last_adopted_height != 0;
+        const bool extent_changed = had_previous && (last_adopted_width != native_width || last_adopted_height != native_height);
+        const auto previous_width = last_adopted_width;
+        const auto previous_height = last_adopted_height;
+        last_adopted_width = native_width;
+        last_adopted_height = native_height;
+
+        if (extent_changed) {
+            SPDLOG_INFO(
+                "[EngineOwned][RT] Scene target extent changed [{}x{}] -> [{}x{}]; scheduling D3D12 texture rebuild",
+                previous_width,
+                previous_height,
+                native_width,
+                native_height);
+            vr->reinitialize_renderer();
+        }
+    }
 
     if (bodycam_ue554_dx12_viewport_adoption &&
         !m_bodycam_scene_target_rebuild_requested.exchange(true, std::memory_order_acq_rel))
@@ -25614,8 +25703,17 @@ sdk::FSceneView* FFakeStereoRenderingHook::sceneview_constructor(sdk::FSceneView
     if (vr->is_native_stereo_fix_enabled()) {
         auto& native_views = g_hook->m_sceneview_data.native_stereo_views;
         if (g_hook->m_sceneview_data.native_stereo_metadata_frame != g_frame_count) {
-            native_views.clear();
             g_hook->m_sceneview_data.native_stereo_metadata_frame = g_frame_count;
+            if (native_views.size() > 256) {
+                for (auto it = native_views.begin(); it != native_views.end();) {
+                    const auto age = it->second.frame <= g_frame_count ? g_frame_count - it->second.frame : UINT32_MAX;
+                    if (age > 600) {
+                        it = native_views.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
         }
 
         const bool valid_stereo_pass =
@@ -25641,6 +25739,39 @@ sdk::FSceneView* FFakeStereoRenderingHook::sceneview_constructor(sdk::FSceneView
                 .projection_hash = native_projection_hash,
                 .projection_valid = native_projection_valid,
             };
+            SPDLOG_INFO_ONCE(
+                "[NativeStereoFix] Captured constructor metadata view={:x} family={:x} pass={} player={} frame={} state={:x} map_size={}",
+                reinterpret_cast<uintptr_t>(result),
+                reinterpret_cast<uintptr_t>(init_options_view_family),
+                init_options_original_stereo_pass,
+                player_index,
+                g_frame_count,
+                reinterpret_cast<uintptr_t>(native_effective_scene_state),
+                native_views.size());
+        } else {
+            SPDLOG_INFO_EVERY_N_SEC(
+                1,
+                "[NativeStereoFix] Skipped constructor metadata view={:x} family={:x} pass={} player={} valid_pass={} frame={}",
+                reinterpret_cast<uintptr_t>(result),
+                reinterpret_cast<uintptr_t>(init_options_view_family),
+                init_options_original_stereo_pass,
+                player_index,
+                valid_stereo_pass,
+                g_frame_count);
+
+            g_native_aux_scene_view_last_ns.store(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count(),
+                std::memory_order_release);
+
+            static std::atomic<int> init_options_diag_dumps{0};
+            if (init_options_view_family != nullptr && init_options_diag_dumps.fetch_add(1) < 6) {
+                SPDLOG_INFO(
+                    "[FSceneViewInitOptions][diag] view={:x} family={:x} raw@0x150={}",
+                    reinterpret_cast<uintptr_t>(result),
+                    reinterpret_cast<uintptr_t>(init_options_view_family),
+                    format_hex_bytes(reinterpret_cast<uintptr_t>(init_options) + 0x150, 0xE0));
+            }
         }
     } else {
         g_hook->m_sceneview_data.native_stereo_views.clear();
@@ -27022,14 +27153,28 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
                     if (metadata_it == metadata.end()) {
                         pair_valid = false;
                         pair_reject_reason = "family view is missing same-frame constructor metadata";
+                        SPDLOG_INFO_EVERY_N_SEC(
+                            2,
+                            "[NativeStereoFix] Metadata miss view={:x} index={} map_size={} map_frame={} current_frame={}",
+                            reinterpret_cast<uintptr_t>(candidate_view),
+                            view_index,
+                            metadata.size(),
+                            g_hook->m_sceneview_data.native_stereo_metadata_frame,
+                            g_frame_count);
                         break;
                     }
 
                     const auto& item = metadata_it->second;
                     if (item.frame != g_frame_count) {
-                        pair_valid = false;
-                        pair_reject_reason = "constructor metadata belongs to another engine frame";
-                        break;
+                        SPDLOG_INFO_EVERY_N_SEC(
+                            2,
+                            "[NativeStereoFix] Stale constructor metadata found view={:x} item_frame={} current_frame={} age={} pass={} family={:x}",
+                            reinterpret_cast<uintptr_t>(candidate_view),
+                            item.frame,
+                            g_frame_count,
+                            item.frame <= g_frame_count ? g_frame_count - item.frame : UINT32_MAX,
+                            item.original_stereo_pass,
+                            reinterpret_cast<uintptr_t>(item.family));
                     }
                     if (item.family != family || item.scene != family->get_scene_interface()) {
                         pair_valid = false;
@@ -27535,6 +27680,7 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
         std::memcpy(&frame, reinterpret_cast<const uint8_t*>(view_family) + offset, sizeof(frame));
         return frame;
     };
+    bool native_packed_eye_halves{};
     const auto publish_native_packet = [&](sdk::FRenderTarget* ue59_planar_right_target = nullptr) {
         auto packet = std::make_shared<NativeStereoFramePacket>();
         packet->capture = native_capture_snapshot;
@@ -27547,6 +27693,11 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
         packet->main_target = original_target;
         packet->scene = view_family_scene;
         packet->ue59_planar_right_target = ue59_planar_right_target;
+        packet->right_eye_from_main_target_right_half = native_packed_eye_halves;
+        packet->silver_aux_ui_family_active =
+            is_silver_palace_executable() && silver_palace_aux_ui_family_active() &&
+            vr->is_native_stereo_fix_enabled() && vr->is_native_stereo_fix_same_pass_enabled() &&
+            vr->is_native_stereo_fix_mirror_frozen_ui_enabled();
         packet->serial = g_hook->m_native_stereo_packet_serial.fetch_add(1, std::memory_order_acq_rel) + 1;
         packet->capture_generation = native_capture_snapshot->generation;
         packet->d3d11_snapshot_transaction = daysgone_snapshot_transaction;
@@ -27555,6 +27706,30 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
         packet->player_index = native_left_metadata.player_index;
         packet->left_pass = native_left_metadata.original_stereo_pass;
         packet->right_pass = native_right_metadata.original_stereo_pass;
+        {
+            bool left_source_matches_adopted = true;
+            const auto adopted_texture = rtm != nullptr ? rtm->get_render_target() : nullptr;
+            FRHITexture2D* live_texture = nullptr;
+            if (auto* const live_viewport = reinterpret_cast<sdk::FViewport*>(original_target);
+                live_viewport != nullptr && adopted_texture != nullptr)
+            {
+                try {
+                    live_texture = live_viewport->get_scene_viewport_render_target_texture_direct();
+                } catch (...) {
+                    live_texture = nullptr;
+                }
+                left_source_matches_adopted = live_texture != nullptr && live_texture == adopted_texture;
+            } else {
+                left_source_matches_adopted = false;
+            }
+            packet->left_source_matches_adopted = left_source_matches_adopted;
+            if (!left_source_matches_adopted) {
+                SPDLOG_INFO_EVERY_N_SEC(2,
+                    "[NativeStereoFix] Live FSceneViewport target diverged from the adopted left scene source (adopted={:x} live={:x}); duplicating the live capture for the left eye",
+                    reinterpret_cast<uintptr_t>(adopted_texture),
+                    reinterpret_cast<uintptr_t>(live_texture));
+            }
+        }
         if (stalker_primary_frame && stalker_secondary_frame) {
             packet->stalker_key = uevr::stalker2_native::make_key(stalker_epoch,
                 *stalker_primary_frame, *stalker_secondary_frame, g_hook->get_frame_delay_compensation());
@@ -28580,6 +28755,7 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
     }
     call_original();
 
+
     uint32_t daysgone_first_frame{};
     stalker_primary_frame = stalker_family_frame();
     if (use_daysgone_same_frame_render) {
@@ -29275,6 +29451,17 @@ FFakeStereoRenderingHook::get_native_stereo_frame_packet_for_submit(int32_t rend
         packet->engine_frame == g_frame_count;
     const bool next_engine_frame_handoff =
         render_frame_delta == 1 && engine_frame_delta == 1;
+    static const bool is_silver_palace = []() {
+        const auto exe_path = utility::get_module_pathw(utility::get_executable());
+        return exe_path && exe_path->find(L"SilverPalaceClient") != std::wstring::npos;
+    }();
+    const bool silver_palace_pipeline_handoff =
+        is_silver_palace && render_frame_delta >= 0 && render_frame_delta <= 3 &&
+        engine_frame_delta == static_cast<uint32_t>(render_frame_delta);
+    const auto consumed_serial = m_native_stereo_consumed_serial.load(std::memory_order_acquire);
+    const bool silver_palace_duplicate_present_reuse =
+        is_silver_palace && packet->serial == consumed_serial &&
+        engine_frame_delta <= 2 && render_frame_delta >= 0 && render_frame_delta <= 8;
     if (observation) {
         observation->window_observed = true;
         observation->render_delta = render_frame_delta;
@@ -29290,7 +29477,8 @@ FFakeStereoRenderingHook::get_native_stereo_frame_packet_for_submit(int32_t rend
     // The present thread can also observe the next engine frame immediately
     // after the render thread publishes a completed packet. Permit exactly
     // that one-frame pipeline handoff; wider cross-frame reuse remains closed.
-    if (!frame_diag::frame_window(render_frame_delta, engine_frame_delta, same_engine_frame_present_grace).accepted()) {
+    if (!frame_diag::frame_window(render_frame_delta, engine_frame_delta, same_engine_frame_present_grace).accepted() &&
+        !silver_palace_pipeline_handoff && !silver_palace_duplicate_present_reuse) {
         record_outcome(frame_diag::Reason::stale_frames);
         if (stale_capture_for_submit_guard != nullptr &&
             m_native_stereo_fix_state.load(std::memory_order_acquire) == NativeStereoFixState::Active &&
@@ -29316,7 +29504,8 @@ FFakeStereoRenderingHook::get_native_stereo_frame_packet_for_submit(int32_t rend
         return nullptr;
     }
 
-    if (!exact_render_frame && (same_engine_frame_present_grace || next_engine_frame_handoff)) {
+    if (!exact_render_frame && (same_engine_frame_present_grace || next_engine_frame_handoff ||
+        silver_palace_pipeline_handoff || silver_palace_duplicate_present_reuse)) {
         SPDLOG_INFO_ONCE(
             "[NativeStereoFix] Accepting validated packet across asynchronous Present handoff "
             "(packet_render_frame={} submit_render_frame={} delta={} packet_engine_frame={} "
@@ -31925,6 +32114,12 @@ void FFakeStereoRenderingHook::adjust_view_rect(FFakeStereoRendering* stereo, in
     if (!VR::get()->is_native_stereo_fix_enabled() || swgr_ue574_dx12_runtime() ||
         goweday_ue561_dx12_runtime() || sinking_city_2_native_runtime() || ue58_native_linked_runtime() || finch_native_fix_runtime() || abzu_native_fix_requested() ||
         (VR::get()->is_using_native_stereo() && subnautica2_shipping_dx12_runtime() != nullptr)) {
+        *x += *w * true_index;
+    } else if (g_hook == nullptr || !g_hook->is_native_stereo_fix_operational()) {
+        // NativeStereoFix is requested but has not validated/activated yet (or failed closed).
+        // Keep stock native stereo layout so the engine renders each eye into its own half instead
+        // of overlapping both views in the left half while the capture-based fix is not operational.
+        SPDLOG_INFO_ONCE("[NativeStereoFix] Fix is enabled but not operational; offsetting eye rectangles for standard native stereo rendering");
         *x += *w * true_index;
     }
 }
@@ -40779,6 +40974,201 @@ bool VRRenderTargetManager_Base::need_reallocate_depth_texture(const void* Depth
     return false;
 }
 
+namespace {
+std::atomic_bool g_engine_owned_ui_hooks_attempted{false};
+std::atomic<uintptr_t> g_engine_owned_ui_vtable_slot{0};
+std::atomic<uintptr_t> g_engine_owned_ui_destroy{0};
+std::vector<safetyhook::MidHook> g_engine_owned_ui_hooks{};
+
+bool engine_owned_ui_module_readable(uintptr_t address, size_t size, bool executable) {
+    const auto module = utility::get_module_within(address);
+    const auto length = module ? utility::get_module_size(*module) : std::nullopt;
+    return module && length &&
+        uevr::post_init::module_window(address, reinterpret_cast<uintptr_t>(*module),
+            reinterpret_cast<uintptr_t>(*module) + *length, size, executable).size() == size;
+}
+
+void engine_owned_ui_texture_call_callback(safetyhook::Context& ctx) {
+    using namespace uevr::buffered_rt;
+
+    if (g_hook == nullptr || g_framework == nullptr || ctx.rax == 0 || ctx.rcx == 0 || ctx.rdx == 0 || ctx.r9 == 0) {
+        return;
+    }
+
+    auto* rtm = g_hook->get_render_target_manager();
+    if (rtm == nullptr) {
+        return;
+    }
+
+    const auto slot = g_engine_owned_ui_vtable_slot.load(std::memory_order_acquire);
+    if (slot == 0) {
+        return;
+    }
+
+    const auto vtable = static_cast<uintptr_t>(ctx.rax);
+    if (!readable(vtable, slot + sizeof(uintptr_t))) {
+        return;
+    }
+
+    uintptr_t target{};
+    std::memcpy(&target, reinterpret_cast<const void*>(vtable + slot), sizeof(target));
+    if (!engine_owned_ui_module_readable(target, 1, true)) {
+        return;
+    }
+
+    if (!readable(static_cast<uintptr_t>(ctx.rcx), sizeof(uintptr_t))) {
+        return;
+    }
+
+    uintptr_t receiver_vtable{};
+    std::memcpy(&receiver_vtable, reinterpret_cast<const void*>(static_cast<uintptr_t>(ctx.rcx)), sizeof(receiver_vtable));
+    if (receiver_vtable != vtable) {
+        return;
+    }
+
+    const auto out_ptr = static_cast<uintptr_t>(ctx.rdx);
+    const auto desc_ptr = static_cast<uintptr_t>(ctx.r9);
+    if (!readable(out_ptr, sizeof(FTexture2DRHIRef)) || !readable(desc_ptr, 0x100)) {
+        return;
+    }
+
+    alignas(16) std::array<uint8_t, 0x100> descriptor{};
+    std::memcpy(descriptor.data(), reinterpret_cast<const void*>(desc_ptr), descriptor.size());
+
+    const auto size = g_framework->is_dx11() ? g_framework->get_d3d11_rt_size() : g_framework->get_d3d12_rt_size();
+    if (size.x <= 0 || size.y <= 0) {
+        return;
+    }
+
+    const auto hmd_width = VR::get()->get_hmd_width();
+    const auto hmd_height = VR::get()->get_hmd_height();
+    if (!patch_descriptor(descriptor, hmd_width * 2, hmd_height,
+            static_cast<uint32_t>(size.x), static_cast<uint32_t>(size.y))) {
+        return;
+    }
+
+    struct TextureResult {
+        FRHITexture2D* texture{};
+    };
+    static_assert(sizeof(TextureResult) == sizeof(FTexture2DRHIRef));
+
+    TextureResult ui{};
+    using CreateTexture = void(*)(void*, TextureResult*, void*, const void*);
+    reinterpret_cast<CreateTexture>(target)(reinterpret_cast<void*>(ctx.rcx), &ui,
+        reinterpret_cast<void*>(ctx.r8), descriptor.data());
+
+    const auto texture = reinterpret_cast<uintptr_t>(ui.texture);
+    if (!readable_texture(texture) || !readable(texture, 12)) {
+        SPDLOG_WARN_ONCE("[EngineOwned][UI] RHI replay returned an invalid texture; keeping fallback UI target");
+        return;
+    }
+
+    uintptr_t texture_vtable{};
+    std::memcpy(&texture_vtable, reinterpret_cast<const void*>(texture), sizeof(texture_vtable));
+    uint32_t flags{};
+    std::memcpy(&flags, reinterpret_cast<const void*>(texture + 8), sizeof(flags));
+    if (!engine_owned_ui_module_readable(texture_vtable, sizeof(uintptr_t), false) ||
+        (flags & 0xc0000000) != 0 || (flags & 0x3fffffff) == 0) {
+        SPDLOG_WARN_ONCE("[EngineOwned][UI] RHI replay texture failed validation; keeping fallback UI target");
+        return;
+    }
+
+    const auto destroy = g_engine_owned_ui_destroy.load(std::memory_order_acquire);
+    rtm->set_engine_owned_ui_target(ui.texture, destroy);
+    SPDLOG_INFO_ONCE("[EngineOwned][UI] Created dedicated UI texture {:x} [{}x{}] via RHI slot {:x}; destroy={:x}",
+        texture, static_cast<uint32_t>(size.x), static_cast<uint32_t>(size.y), slot, destroy);
+}
+
+bool install_engine_owned_ui_texture_hooks(uintptr_t callsite) {
+    if (g_engine_owned_ui_hooks_attempted.exchange(true, std::memory_order_acq_rel)) {
+        return !g_engine_owned_ui_hooks.empty();
+    }
+
+    if (callsite == 0) {
+        return false;
+    }
+
+    constexpr size_t scan_span = 0x300;
+    constexpr size_t destroy_span = 0x180;
+
+    std::array<uint8_t, destroy_span> code{};
+    if (uevr::buffered_rt::readable(callsite, code.size())) {
+        std::memcpy(code.data(), reinterpret_cast<const void*>(callsite), code.size());
+        if (const auto destroy = uevr::buffered_rt::find_destroy(
+                std::span<const uint8_t>{code.data(), code.size()}, callsite)) {
+            if (engine_owned_ui_module_readable(*destroy, uevr::buffered_rt::destroy_entry.size(), true) &&
+                std::memcmp(reinterpret_cast<const void*>(*destroy), uevr::buffered_rt::destroy_entry.data(),
+                    uevr::buffered_rt::destroy_entry.size()) == 0) {
+                g_engine_owned_ui_destroy.store(*destroy, std::memory_order_release);
+            }
+        }
+    }
+
+    struct Candidate {
+        uintptr_t callsite{};
+        uintptr_t slot{};
+    };
+
+    std::vector<Candidate> candidates{};
+    const auto scan_end = callsite + scan_span;
+    if (!is_executable_process_range(callsite, scan_span)) {
+        return false;
+    }
+
+    for (auto ip = callsite; ip < scan_end;) {
+        const auto decoded = utility::decode_one(reinterpret_cast<uint8_t*>(ip), scan_end - ip);
+        if (!decoded || decoded->Length == 0 || decoded->Length > scan_end - ip) {
+            break;
+        }
+
+        if (decoded->Instruction == ND_INS_RETN || decoded->Instruction == ND_INS_INT3) {
+            break;
+        }
+
+        if (std::string_view{decoded->Mnemonic}.starts_with("CALL") && decoded->OperandsCount >= 1) {
+            const auto& op = decoded->Operands[0];
+            if (op.Type == ND_OP_MEM && op.Info.Memory.HasBase && !op.Info.Memory.HasIndex &&
+                !op.Info.Memory.IsRipRel && op.Info.Memory.Base == NDR_RAX && op.Info.Memory.HasDisp)
+            {
+                const auto disp = static_cast<int64_t>(op.Info.Memory.Disp);
+                if (disp >= 0x40 && disp < 0x1000 && (disp % static_cast<int64_t>(sizeof(uintptr_t))) == 0) {
+                    candidates.push_back(Candidate{ip, static_cast<uintptr_t>(disp)});
+                }
+            }
+        }
+
+        ip += decoded->Length;
+    }
+
+    if (candidates.empty()) {
+        return false;
+    }
+
+    const auto slot = candidates.front().slot;
+    g_engine_owned_ui_vtable_slot.store(slot, std::memory_order_release);
+
+    for (const auto& candidate : candidates) {
+        if (candidate.slot != slot) {
+            continue;
+        }
+
+        auto hook = safetyhook::MidHook::create(reinterpret_cast<void*>(candidate.callsite),
+            +[](safetyhook::Context& ctx) { engine_owned_ui_texture_call_callback(ctx); });
+
+        if (!hook) {
+            SPDLOG_WARN("[EngineOwned][UI] Failed to create indirect RHI midhook at {:x}", candidate.callsite);
+            continue;
+        }
+
+        g_engine_owned_ui_hooks.push_back(std::move(*hook));
+        SPDLOG_INFO("[EngineOwned][UI] Installed indirect RHI replay midhook at {:x} slot={:x} destroy={:x}",
+            candidate.callsite, slot, g_engine_owned_ui_destroy.load(std::memory_order_acquire));
+    }
+
+    return !g_engine_owned_ui_hooks.empty();
+}
+}
+
 void VRRenderTargetManager_Base::pre_texture_hook_callback(safetyhook::Context& ctx, bool from_second) {
     if (g_framework->is_dx12() && shf_is_current_game()) {
         if (shf_texture_diagnostics_enabled()) {
@@ -41373,8 +41763,15 @@ void VRRenderTargetManager_Base::pre_texture_hook_callback(safetyhook::Context& 
         jitted_func();
     };
 
-    static FTexture2DRHIRef out{};
-    static FTexture2DRHIRef shader_out{};
+    struct alignas(16) ReplayTextureBuffer {
+        FTexture2DRHIRef texture_ref{};
+        uint8_t reserve[0x800 - sizeof(FTexture2DRHIRef)]{};
+    };
+
+    static ReplayTextureBuffer out_storage{};
+    static ReplayTextureBuffer shader_out_storage{};
+    auto& out = out_storage.texture_ref;
+    auto& shader_out = shader_out_storage.texture_ref;
 
     const auto size = g_framework->is_dx11() ? g_framework->get_d3d11_rt_size() : g_framework->get_d3d12_rt_size();
     const auto stack_args = (uintptr_t*)(ctx.rsp + 0x20);
@@ -41579,7 +41976,31 @@ void VRRenderTargetManager_Base::pre_texture_hook_callback(safetyhook::Context& 
 
             // RDX check is to make sure RDX is a pointer and not something like the width which would be a relatively small integer
             if (rtm->is_using_texture_desc && rtm->is_version_greq_5_1 && ctx.rdx >= 65535) {
+                if (rtm->duplicate_ui_replay_disabled.load(std::memory_order_acquire)) {
+                    if (rtm->texture_hook_ref == nullptr || rtm->texture_hook_ref->texture == nullptr) {
+                        rtm->texture_hook_ref = (FTexture2DRHIRef*)ctx.rcx;
+                    }
+                    return;
+                }
+
                 SPDLOG_INFO("Calling UE5 texture desc version of texture create");
+
+                static bool replay_diagnostics_logged = false;
+                if (!replay_diagnostics_logged) {
+                    replay_diagnostics_logged = true;
+                    const auto callsite = rtm->last_texture_create_callsite;
+                    const auto callsite_window = callsite >= 0x20 ? callsite - 0x20 : callsite;
+
+                    SPDLOG_INFO("[UE5][RT] replay diagnostics: callsite={:x} target={:x} rcx={:x} rdx={:x} r8={:x} r9={:x} rax={:x} rsp={:x} tex_hook_ref={:x}",
+                        callsite, func_ptr, ctx.rcx, ctx.rdx, ctx.r8, ctx.r9, ctx.rax, ctx.rsp, (uintptr_t)rtm->texture_hook_ref);
+                    SPDLOG_INFO("[UE5][RT] callsite {:x} window: {}", callsite_window, format_hex_bytes(callsite_window, 0x140));
+                    SPDLOG_INFO("[UE5][RT] target {:x} head: {}", func_ptr, format_hex_bytes(func_ptr, 0x100));
+                    SPDLOG_INFO("[UE5][RT] descriptor {:x}: {}", ctx.rdx, format_hex_bytes(ctx.rdx, 0x60));
+
+                    for (int i = 0; i < 8; ++i) {
+                        SPDLOG_INFO("[UE5][RT] stack[{}] = {:x}", i, stack_args[i]);
+                    }
+                }
 
                 void (*func)(
                     FTexture2DRHIRef* out,
@@ -41618,6 +42039,7 @@ void VRRenderTargetManager_Base::pre_texture_hook_callback(safetyhook::Context& 
                     }
                 }
 
+                out.texture = nullptr;
                 func(&out, ctx.rdx, ctx.r8, ctx.r9);
 
                 if (width_offset && height_offset) {
@@ -41626,6 +42048,37 @@ void VRRenderTargetManager_Base::pre_texture_hook_callback(safetyhook::Context& 
 
                     x = old_width;
                     y = old_height;
+                }
+
+                auto is_plausible_replay_texture = [](FRHITexture2D* tex) -> bool {
+                    if (tex == nullptr || IsBadReadPtr(tex, sizeof(void*))) {
+                        return false;
+                    }
+
+                    void* vtable{};
+                    if (!sdk::discovery::read_process(nullptr, reinterpret_cast<uintptr_t>(tex), &vtable, sizeof(vtable)) ||
+                        vtable == nullptr || IsBadReadPtr(vtable, sizeof(void*)))
+                    {
+                        return false;
+                    }
+
+                    return utility::get_module_within(vtable).has_value();
+                };
+
+                if (!is_plausible_replay_texture(out.texture)) {
+                    SPDLOG_ERROR("[UE5][RT] Duplicate UI replay at {:x} returned invalid texture {:x}; skipping replay and keeping engine-owned allocation (callsite={:x}, desc={:x})",
+                        func_ptr, (uintptr_t)out.texture, rtm->last_texture_create_callsite, ctx.rdx);
+                    rtm->duplicate_ui_replay_disabled.store(true, std::memory_order_release);
+                    out.texture = nullptr;
+
+                    if (rtm->texture_hook_ref == nullptr || rtm->texture_hook_ref->texture == nullptr) {
+                        SPDLOG_INFO("Had to set texture hook ref in pre texture hook!");
+                        rtm->texture_hook_ref = (FTexture2DRHIRef*)ctx.rcx;
+                    }
+
+                    install_engine_owned_ui_texture_hooks(rtm->last_texture_create_callsite);
+
+                    return;
                 }
 
                 if (rtm->texture_hook_ref == nullptr || rtm->texture_hook_ref->texture == nullptr) {
@@ -46528,6 +46981,7 @@ bool VRRenderTargetManager_Base::allocate_render_target_texture(uintptr_t return
                     if (is_call && !next_call_is_not_the_right_one) {
                         const auto post_call = (uintptr_t)ip + decoded->Length;
                         SPDLOG_INFO("AllocateRenderTargetTexture post_call: {:x}, rel {:x}", post_call, post_call - (uintptr_t)*utility::get_module_within((void*)post_call));
+                        this->last_texture_create_callsite = (uintptr_t)ip;
 
                         if (*(uint8_t*)ip == 0xE8) {
                             SPDLOG_INFO("E8 call found!");

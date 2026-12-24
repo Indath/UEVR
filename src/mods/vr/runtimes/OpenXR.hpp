@@ -181,6 +181,7 @@ public:
         XrSwapchain color_swapchain{XR_NULL_HANDLE};
         bool submitted{};
     };
+    bool mirror_right_view_to_left{};
     XrResult end_frame(const std::vector<XrCompositionLayerBaseHeader*>& quad_layers, bool has_depth = false,
         PackedStereoSubmission* packed_stereo = nullptr,
         uevr::dispatch_movie::Submission dispatch_movie = {}, bool omit_native_fix_scene = false);
@@ -264,6 +265,7 @@ public:
     XrViewState view_state{XR_TYPE_VIEW_STATE};
     XrViewState stage_view_state{XR_TYPE_VIEW_STATE};
     XrFrameState frame_state{XR_TYPE_FRAME_STATE};
+    XrTime last_wait_display_time{0};
 
     XrSessionState session_state{XR_SESSION_STATE_UNKNOWN};
 
@@ -285,7 +287,7 @@ public:
 
     //std::deque<std::vector<XrView>> stage_view_queue{};
     struct PipelineState {
-        XrFrameState frame_state{XR_TYPE_FRAME_STATE};
+    XrFrameState frame_state{XR_TYPE_FRAME_STATE};
         XrSpaceLocation view_space_location{XR_TYPE_SPACE_LOCATION};
         std::vector<XrView> stage_views{};
         uint32_t frame_count{0}; // Updated on game thread prior to rendering

@@ -561,6 +561,63 @@ bool force_windrose_shadow_runtime_cvars_once(int attempt) {
 
     return true;
 }
+
+bool is_silver_palace_dx12_current_game_for_cvars() {
+    if (g_framework == nullptr || !g_framework->is_dx12()) {
+        return false;
+    }
+
+    static const bool result = []() {
+        const auto exe_path = utility::get_module_pathw(utility::get_executable());
+        return exe_path && exe_path->find(L"SilverPalaceClient") != std::wstring::npos;
+    }();
+
+    return result;
+}
+
+bool force_silver_palace_shadow_runtime_cvars_once(int attempt) {
+    if (!is_silver_palace_dx12_current_game_for_cvars()) {
+        return true;
+    }
+
+    const auto console_manager = sdk::FConsoleManager::get();
+
+    if (console_manager == nullptr) {
+        return false;
+    }
+
+    auto object = console_manager->find(L"r.Shadow.Virtual.Cache");
+
+    if (object == nullptr) {
+        return false;
+    }
+
+    auto variable = (sdk::IConsoleVariable*)object;
+    int before{};
+    int after{};
+    bool ok{};
+
+    try {
+        before = variable->GetInt();
+        ok = variable->Set(L"0");
+        after = variable->GetInt();
+    } catch (...) {
+        ok = false;
+    }
+
+    const bool applied = ok || after == 0;
+
+    if (applied || attempt == 1) {
+        SPDLOG_INFO(
+            "[SilverPalace][Shadow] forced r.Shadow.Virtual.Cache: before={} requested=0 after={} ok={} attempt={}",
+            before,
+            after,
+            ok,
+            attempt);
+    }
+
+    return applied;
+}
 }
 
 void CVarManager::process_stalker2_sharpen_priority() {
@@ -981,6 +1038,8 @@ void CVarManager::on_pre_engine_tick(sdk::UGameEngine* engine, float delta) {
         m_aphelion_framegen_runtime_cvar_attempts = 0;
         m_windrose_shadow_runtime_cvars_done = false;
         m_windrose_shadow_runtime_cvar_attempts = 0;
+        m_silver_palace_shadow_runtime_cvars_done = false;
+        m_silver_palace_shadow_runtime_cvar_attempts = 0;
     }
 
     if (!m_ue51_fsr3_runtime_cvars_done) {
@@ -1026,6 +1085,17 @@ void CVarManager::on_pre_engine_tick(sdk::UGameEngine* engine, float delta) {
         } else if (m_windrose_shadow_runtime_cvar_attempts >= 600) {
             SPDLOG_WARN("[Windrose][UE5.6][ShadowCrash] cvars were not found after {} attempts; giving up", m_windrose_shadow_runtime_cvar_attempts);
             m_windrose_shadow_runtime_cvars_done = true;
+        }
+    }
+
+    if (!m_silver_palace_shadow_runtime_cvars_done) {
+        ++m_silver_palace_shadow_runtime_cvar_attempts;
+
+        if (force_silver_palace_shadow_runtime_cvars_once(m_silver_palace_shadow_runtime_cvar_attempts)) {
+            m_silver_palace_shadow_runtime_cvars_done = true;
+        } else if (m_silver_palace_shadow_runtime_cvar_attempts >= 600) {
+            SPDLOG_WARN("[SilverPalace][Shadow] cvars were not found after {} attempts; giving up", m_silver_palace_shadow_runtime_cvar_attempts);
+            m_silver_palace_shadow_runtime_cvars_done = true;
         }
     }
 }
