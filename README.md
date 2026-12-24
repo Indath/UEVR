@@ -24,6 +24,14 @@ This is an **unofficial community fork** of [praydog/UEVR](https://github.com/pr
 When building from a clean clone, also apply the UESDK patch carried in
 `patches/uesdk-silver-palace.patch` (see `CREDITS.md` / `COMPILING.md`).
 
+## ⚠️ Anti-Cheat & Account Risk Disclaimer
+
+*Use this VR mod at your own risk.** *Silver Palace* uses **AntiCheatExpert (ACE)** anti-cheat and enforces strict penalties—up to **permanent account bans**—for using third-party tools or modifying game files/memory, even when no cheating or unfair advantage is intended.
+
+* **No ban immunity:** Even if a VR mod only alters camera rendering or head-tracking, anti-cheat systems can still flag injected DLLs, memory hooks, or modified runtime behavior.
+* **No warranty or liability:** This project is an unofficial, fan-made modification and is not affiliated with, endorsed by, or supported by Elementa Games or the *Silver Palace* developers. The author(s) are not responsible for account suspensions, bans, lost purchases/progress, crashes, or any other damages resulting from using this software.
+* **Terms of Service:** You are solely responsible for reviewing and complying with *Silver Palace*'s Terms of Service and End User License Agreement before running this mod.
+
 ## Supported Engine Versions
 
 4.8 - 5.9
