@@ -4434,6 +4434,7 @@ nlohmann::json VR::get_support_diagnostics() {
             {"note", "Ages belong to the last telemetry sample, not necessarily this export; zero samples means unavailable."}}},
         {"native_fix_same_pass", is_native_stereo_fix_same_pass_enabled()},
         {"native_fix_mirror_frozen_ui", is_native_stereo_fix_mirror_frozen_ui_enabled()},
+        {"native_fix_share_distance_field", is_native_stereo_fix_share_distance_field_enabled()},
         {"native_fix_preserve_secondary_pass", is_native_stereo_fix_preserve_secondary_pass_enabled()},
     };
     if (m_fake_stereo_hook != nullptr) {
@@ -8949,6 +8950,11 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
                 "Active with Use Same Stereo Pass. During the 2D UI/cutscene screens where the game pauses the "
                 "stereo scene target, both eyes show the same frozen frame (with the UI quad unchanged) instead of "
                 "one frozen and one live eye. Turn off to restore the previous mixed-eye behavior.");
+            m_native_stereo_fix_share_distance_field->draw("Share Distance Field Between Eyes");
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Both eyes use the left eye's global distance field.\n"
+                                  "Fixes Lumen lighting that differs between the eyes at a distance.");
+            }
             m_native_stereo_fix_preserve_secondary_pass->draw("Preserve Secondary Pass on UE5.5+");
             if (stalker2_native_fix_requires_same_pass_cached()) {
                 m_stalker2_native_pair_experiment->draw("Experimental Stalker 2 Exact Native Pair");

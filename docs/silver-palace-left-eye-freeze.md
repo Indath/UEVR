@@ -186,11 +186,85 @@ The `Retiming xrEndFrame` log was reduced from every 2 s to every 10 s. Everspac
 Remaining Pimax suggestions (still user-side): try `VR_UncapFramerate=false` (or lower per-eye resolution /
 resolution scale) so the game can hold a steady cadence near 90 Hz instead of 45-56 fps.
 
+## Right-eye shadows / Lumen lighting darker in small rooms (resolved)
+
+### Symptom
+
+In small interior rooms and some darkened cutscene scenes the right eye was noticeably darker than the left:
+lamps' light did not reach the floor/character properly in the right eye, and shadows around characters/edges
+differed between eyes. Outside/bright maps looked almost identical, so it only became obvious where Lumen
+indirect lighting dominated.
+
+### Evidence gathered
+
+- GPU readback of both sources in a dark room: left eye mean luminance `26.0` vs right `10.9` (95% dark pixels
+  on the right vs 79% left). The right capture kept emissive fixtures but lost most indirect/local lighting.
+- `swap_views=1` (right view rendered into the engine viewport target and left view into the capture target,
+  keeping pass order) moved the dark image to the left eye -> the problem followed the **right `FSceneView`**,
+  not the capture target or pass order.
+- `swap_eye_order=1` broke the image with no lighting change; `no_decrement=1` (skip the scene frame-count
+  decrement before the right pass) changed nothing.
+- The two views already use **separate `FSceneViewState` instances** (`same=false`, `known=2`); forcing the
+  right view onto the left state only made Native Stereo Fix reject the pair for sharing state.
+- Ruled out individually with live cvar toggles and measurements: VSM on/off (`r.Shadow.Virtual.Enable`),
+  VSM cache (`r.Shadow.Virtual.Cache`), contact shadows, AO/GTAO, Lumen GI/reflections, Lumen temporal filters,
+  Lumen screen traces, Lumen hardware ray tracing, MegaLights, Cartoon offset/per-object/AverageMainLightShadow
+  cvars, shadow batch spot lights/per-object projection, point-light whole-scene shadows, shadow resolution
+  scale and denoiser. `r.ShadowQuality=0` removed the darkening (`ratio ~1.0`) and restoring `3` brought it
+  back (`ratio ~0.4-0.6`) - confirming the shadowed/indirect lighting path was the difference.
+- Toggling `r.Lumen.DiffuseIndirect.Allow` off/on temporarily cleared it, as did resetting other lighting
+  cvars. This is the signature of a **Lumen rebuild**: it agrees again until the next incremental mismatch.
+- `r.HorizontalProjectionOverride=Canted` (ported from Remleo/UEVR `82fa0311`, kept as an option) did **not**
+  fix this particular per-eye darkness, though it remains available for other titles that shade differently
+  from asymmetric eye projections.
+
+### Root cause
+
+Each eye's `FSceneViewState` owns its own `FPersistentGlobalDistanceFieldData` (the engine's `ShareOrigin`
+would have shared it, but `ULocalPlayer` allocates one state per eye without it). The global distance field is
+updated incrementally from the scene's list of modified primitives, and the engine **resets that list after
+every view family**. Native Stereo Fix renders each eye as a separate view family, so the eye rendered second
+(the right eye) never hears about scene changes; its distance field goes stale and Lumen's lighting/shadowing
+differs between the eyes until a full rebuild (save load or Lumen cvar reset).
+
+Note: UE 5.4.0/5.4.1 also shipped an engine VR shadow bug (`ShadowProjectionPixelShader.usf` using
+`MobileMultiviewShadowTransform` whenever `INSTANCED_STEREO` is enabled without the `SHADING_PATH_MOBILE`
+guard, fixed in 5.4.2/5.4.3). Silver Palace is UE 5.4.1, but that shader path was not what made our right-eye
+GI differ in this two-pass setup; the per-eye distance field was.
+
+### Fix
+
+Ported Remleo/UEVR's **Share Distance Field Between Eyes** (`Remleo/UEVR` commit `28a6d325`):
+`src/mods/vr/SharedDistanceField.cpp/.hpp` + CMake entry + UI toggle in `Native Stereo Fix`
+(`VR_NativeStereoFixShareDistanceField`, default off; enabled in the Silver Palace profile config).
+
+- On `FSceneView` construction (eye 0/1) it records each eye's view state and discovers the offset of
+  `FSceneView::State` by scanning the constructed view for its passed view state.
+- On `PreRenderViewFamily_RenderThread`, before the family renders, it repoints the right eye's
+  `FSceneViewState::GlobalDistanceFieldData` ref-counted pointer to the left eye's field (AddRef/Release
+  balanced; the right field is kept referenced and restored when disabled). The renderer then updates one
+  field per frame and both views read it.
+- Nothing is hard-coded: the field offset is derived from the code that writes the view-state vtable's
+  `ShareOrigin` branch (inline AddRef path for 5.5, `TRefCountPtr::operator=` path for 5.4); it is only used if
+  both states hold a live ref-counted object of the same class at exactly one candidate offset. Otherwise it
+  logs and touches nothing.
+- Verified in the dark room: log lines
+  `[SharedDistanceField] FSceneView::State at ...`, `FSceneViewState::GlobalDistanceFieldData at ...`,
+  `Right eye's view state ... now uses the left eye's distance field ...`; shadows and lighting match in both
+  eyes (left/right brightness ratio ~1.0), user-confirmed fixed.
+
+All temporary shadow/diagnostic probes (live flag file parsing, reset-Lumen auto-toggle, trigger-based GPU eye
+dumps, scene-state/ctor-relabel live experiments, packed-right-half/decrement probes) were removed before the
+release build so they consume no CPU/GPU/disk time in normal play.
+
 ## Test status
 
 - Worked with the user: in the problematic UI/cutscene screens both eyes show the same static frame with the
   UI quad on top; normal stereo resumes when the screen closes.
 - Toggle is visible under Native Stereo Fix and defaults on.
+- Right-eye shadows/Lumen lighting now match the left eye in small dark rooms with
+  `VR_NativeStereoFixShareDistanceField=true`.
 - The cutscene camera-pan CPU crash remains a separate game-thread issue that was not reproduced after the
   diagnostic/probe builds were removed; the GPU TDR was tied to the removed clone experiment / very high
   resolution.
+

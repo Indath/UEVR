@@ -213,6 +213,12 @@ struct VRRuntime {
     // used to crop the rendered eye textures to account for projection adjustments
     float view_bounds[2][4] = {0, 1, 0, 1, 0, 1, 0, 1};
 
+    // Canted horizontal projection: each eye's camera is yawed by canted_yaw (radians, about the view's +Y, so
+    // positive turns it left) onto the middle of its own field of view, which is then symmetric, canted_half wide
+    // on each side. Derived with the projections; zero while the override is not canted.
+    float canted_yaw[2]{};
+    float canted_half[2]{};
+
     float last_eye_matrix_nearz = 0.01f;
     bool should_update_eye_matrices{true};
     bool should_recalculate_eye_projections{false};

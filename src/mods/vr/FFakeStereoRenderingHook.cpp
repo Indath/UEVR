@@ -156,6 +156,7 @@
 
 #include "FFakeStereoRenderingHook.hpp"
 #include "CompatibilityPolicy.hpp"
+#include "SharedDistanceField.hpp"
 
 static std::atomic<int64_t> g_native_aux_scene_view_last_ns{0};
 
@@ -176,6 +177,7 @@ static bool silver_palace_aux_ui_family_active() {
         std::chrono::steady_clock::now().time_since_epoch()).count();
     return now_ns - last_ns < 500'000'000LL;
 }
+
 #include "BodycamTextureLayout.hpp"
 #include "HellraiserCaptureLayout.hpp"
 #include "BreathedgeInventoryPolicy.hpp"
@@ -23721,14 +23723,14 @@ struct SceneViewExtensionAnalyzer {
         cmd_frame_counts[last_command] = frame_count;
 
         if (original_vtables.contains(last_command) || *(void**)last_command == new_vtable.data()) {
-            if (shf_is_current_game() && same_frame_duplicate) {
+            if (is_silver_palace_executable() && same_frame_duplicate) {
                 // Silver Palace's Native Stereo Fix renders the primary/secondary families from
                 // two view-family callbacks in the same engine frame. Both callbacks target the
                 // same pending RHI root command; the first one already installed the hook and
                 // updated its frame count. This is expected, not a missed frame.
                 SPDLOG_INFO_EVERY_N_SEC(
                     30,
-                    "[SHf][RHI] Reusing the already-hooked RHI command for a second same-frame callback (frame_count={})",
+                    "[SilverPalace][RHI] Reusing the already-hooked RHI command for a second same-frame callback (frame_count={})",
                     frame_count);
                 return;
             }
@@ -25715,6 +25717,14 @@ sdk::FSceneView* FFakeStereoRenderingHook::sceneview_constructor(sdk::FSceneView
 
     auto result = g_hook->m_sceneview_data.constructor_hook.unsafe_call<sdk::FSceneView*>(view, init_options, a3, a4);
 
+    if (vr->is_native_stereo_fix_enabled() && result != nullptr &&
+        (init_options_original_stereo_pass == EStereoscopicPass::eSSP_PRIMARY ||
+         init_options_original_stereo_pass == EStereoscopicPass::eSSP_SECONDARY))
+    {
+        const uint32_t eye = init_options_original_stereo_pass == EStereoscopicPass::eSSP_PRIMARY ? 0u : 1u;
+        SharedDistanceField::on_view_constructed(result, reinterpret_cast<void*>(native_effective_scene_state), eye);
+    }
+
     if (vr->is_native_stereo_fix_enabled()) {
         auto& native_views = g_hook->m_sceneview_data.native_stereo_views;
         if (g_hook->m_sceneview_data.native_stereo_metadata_frame != g_frame_count) {
@@ -27695,7 +27705,6 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
         std::memcpy(&frame, reinterpret_cast<const uint8_t*>(view_family) + offset, sizeof(frame));
         return frame;
     };
-    bool native_packed_eye_halves{};
     const auto publish_native_packet = [&](sdk::FRenderTarget* ue59_planar_right_target = nullptr) {
         auto packet = std::make_shared<NativeStereoFramePacket>();
         packet->capture = native_capture_snapshot;
@@ -27708,7 +27717,6 @@ void FFakeStereoRenderingHook::begin_render_viewfamily_real(void* render_module,
         packet->main_target = original_target;
         packet->scene = view_family_scene;
         packet->ue59_planar_right_target = ue59_planar_right_target;
-        packet->right_eye_from_main_target_right_half = native_packed_eye_halves;
         packet->silver_aux_ui_family_active =
             is_silver_palace_executable() && silver_palace_aux_ui_family_active() &&
             vr->is_native_stereo_fix_enabled() && vr->is_native_stereo_fix_same_pass_enabled() &&
@@ -30028,6 +30036,10 @@ void FFakeStereoRenderingHook::pre_render_viewfamily_renderthread(ISceneViewExte
     }
 
     g_hook->note_prerender_viewfamily_seen();
+
+    SharedDistanceField::on_pre_render(
+        view_family,
+        vr->is_native_stereo_fix_enabled() && vr->is_native_stereo_fix_share_distance_field_enabled());
 
     static size_t execution_count{0};
 
@@ -32435,7 +32447,13 @@ __forceinline void FFakeStereoRenderingHook::calculate_stereo_view_offset(
         }
 
         if (!is_2d_screen) {
-            const auto euler = glm::degrees(utility::math::euler_angles_from_steamvr(new_rotation));
+            // A canted projection yaws the camera onto the middle of the eye's field (OpenXR.cpp); only the
+            // direction turns, the eye stays where eye_separation put it.
+            const auto canted_yaw = true_index < 2 ? vr->get_runtime()->canted_yaw[true_index] : 0.0f;
+            const auto view_rotation_eye = canted_yaw != 0.0f
+                ? glm::normalize(new_rotation * glm::angleAxis(canted_yaw, glm::vec3{0.0f, 1.0f, 0.0f}))
+                : new_rotation;
+            const auto euler = glm::degrees(utility::math::euler_angles_from_steamvr(view_rotation_eye));
 
             if (!has_double_precision) {
                 view_rotation->pitch = euler.x;

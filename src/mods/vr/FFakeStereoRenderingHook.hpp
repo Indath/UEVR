@@ -943,7 +943,6 @@ public:
         bool stalker_pose_valid{};
         uint32_t stalker_pose_frame{};
         bool left_source_matches_adopted{true};
-        bool right_eye_from_main_target_right_half{};
         bool silver_aux_ui_family_active{};
         // Observation only; never used to accept a packet or retime a frame.
         uevr::native_frame::ClockStamp diagnostic_clock{};

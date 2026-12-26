@@ -1897,6 +1897,7 @@ list(APPEND uevr_SOURCES
 	"src/mods/vr/KtjLOpenXRFactory.cpp"
 	"src/mods/vr/OverlayComponent.cpp"
 	"src/mods/vr/RenderTargetPoolHook.cpp"
+	"src/mods/vr/SharedDistanceField.cpp"
 	"src/mods/vr/SatisfactoryRuntime.cpp"
 	"src/mods/vr/UE57SlateSymbols.cpp"
 	"src/mods/vr/d3d12/CommandContext.cpp"

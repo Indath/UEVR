@@ -2073,7 +2073,19 @@ VRRuntime::Error OpenXR::update_matrices(float nearz, float farz) {
             float max_inner = std::max(this->raw_projections[0][1], -this->raw_projections[1][0]);
             tan_half_fov[0] = eye == 0 ? -max_outer : -max_inner;
             tan_half_fov[1] = eye == 0 ? max_inner : max_outer;
+        } else if (vr->get_horizontal_projection_override() == VR::HORIZONTAL_PROJECTION_OVERRIDE::HORIZONTAL_CANTED) {
+            // The eye's own field, split evenly about its middle direction: the same angles, no strip rendered
+            // for nothing. The camera is yawed onto that middle (calculate_stereo_view_offset) and the layer is
+            // submitted with the same yaw, so the compositor reprojects it where the runtime asked.
+            const auto angle_left = std::atan(this->raw_projections[eye][0]);
+            const auto angle_right = std::atan(this->raw_projections[eye][1]);
+            this->canted_yaw[eye] = -(angle_left + angle_right) * 0.5f;
+            this->canted_half[eye] = (angle_right - angle_left) * 0.5f;
+            tan_half_fov[0] = -std::tan(this->canted_half[eye]);
+            tan_half_fov[1] = std::tan(this->canted_half[eye]);
         } else {
+            this->canted_yaw[eye] = 0.0f;
+            this->canted_half[eye] = 0.0f;
             tan_half_fov[0] = this->raw_projections[eye][0];
             tan_half_fov[1] = this->raw_projections[eye][1];
         }
@@ -2095,6 +2107,12 @@ VRRuntime::Error OpenXR::update_matrices(float nearz, float farz) {
         view_bounds[eye][1] = 0.5f + 0.5f * this->raw_projections[eye][1] / tan_half_fov[1];
         view_bounds[eye][2] = 0.5f - 0.5f * this->raw_projections[eye][2] / tan_half_fov[2];
         view_bounds[eye][3] = 0.5f + 0.5f * this->raw_projections[eye][3] / tan_half_fov[3];
+
+        if (vr->get_horizontal_projection_override() == VR::HORIZONTAL_PROJECTION_OVERRIDE::HORIZONTAL_CANTED) {
+            // Nothing is cropped: the whole width is the submitted field.
+            view_bounds[eye][0] = 0.0f;
+            view_bounds[eye][1] = 1.0f;
+        }
 
         // if we've derived the right eye, we have up to date view bounds for both so adjust the render target if necessary
         if (eye == 1) {
@@ -4081,6 +4099,18 @@ XrResult OpenXR::end_frame(const std::vector<XrCompositionLayerBaseHeader*>& qua
             } else {
                 projection_layer_views[i].pose = stalker_pair ? stalker_pair->views[i].pose : pipelined_stage_views[i].pose;
                 projection_layer_views[i].fov = stalker_pair ? stalker_pair->views[i].fov : pipelined_stage_views[i].fov;
+
+                // Canted: the picture was rendered yawed onto the middle of the eye's field, symmetric about it, so it is
+                // submitted the same way and the compositor puts it back where the runtime asked.
+                if (i < 2 && this->canted_half[i] > 0.0f) {
+                    auto& pose = projection_layer_views[i].pose;
+                    const auto yaw = glm::angleAxis(this->canted_yaw[i], glm::vec3{0.0f, 1.0f, 0.0f});
+                    pose.orientation = OpenXR::to_openxr(glm::normalize(OpenXR::to_glm(pose.orientation) * yaw));
+
+                    auto& fov = projection_layer_views[i].fov;
+                    fov.angleLeft = -this->canted_half[i];
+                    fov.angleRight = this->canted_half[i];
+                }
             }
             projection_layer_views[i].subImage.swapchain = swapchain->handle;
             projection_layer_views[i].subImage.imageArrayIndex = has_native_stereo_array ? (uint32_t)i : 0;

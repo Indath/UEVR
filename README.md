@@ -15,8 +15,10 @@ This is an **unofficial community fork** of [praydog/UEVR](https://github.com/pr
 - **This fork maintained by:** Indath — [github.com/Indath](https://github.com/Indath), fork at
   [Indath/UEVR](https://github.com/Indath/UEVR).
   Adds Silver Palace (`SilverPalaceClient-Win64-Shipping`) compatibility work: Native Stereo Fix
-  frozen-frame mirroring for 2D UI/cutscene screens, OpenXR pose-prediction display-time alignment, build
-  helper scripts and notes in `docs/silver-palace-left-eye-freeze.md`.
+  frozen-frame mirroring for 2D UI/cutscene screens, right-eye shadow/Lumen lighting fix via shared global
+  distance field (ported from [Remleo/UEVR](https://github.com/Remleo/UEVR)), OpenXR pose-prediction
+  display-time alignment, build helper scripts and notes in `docs/silver-palace-left-eye-freeze.md`.
+  **Canted horizontal projection** (also from Remleo/UEVR) is included as a projection option.
 - **Optional runtime diagnostics tooling:** integrates with **UEVR-MCP** by **elliotttate** —
   [elliotttate/uevr-mcp](https://github.com/elliotttate/uevr-mcp). `uevr_mcp.dll` / `UevrMcpServer.exe` are
   not included in this repository and remain under UEVR-MCP's own terms. See `CREDITS.md`.

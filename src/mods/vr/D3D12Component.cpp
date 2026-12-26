@@ -3819,12 +3819,8 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
             const bool freeze_mirror =
                 native_stereo_packet->silver_aux_ui_family_active &&
                 native_stereo_packet->left_source_matches_adopted;
-            const bool packed_right_half =
-                !freeze_mirror &&
-                native_stereo_packet->right_eye_from_main_target_right_half &&
-                native_stereo_packet->left_source_matches_adopted;
             const bool mirror_live_capture =
-                !freeze_mirror && !packed_right_half &&
+                !freeze_mirror &&
                 !native_stereo_packet->left_source_matches_adopted &&
                 right_width != 0 && right_height != 0 &&
                 right_width <= left_width && right_height <= left_height;
@@ -3842,20 +3838,12 @@ vr::EVRCompositorError D3D12Component::on_frame(VR* vr) {
                 mirror_live_capture ? &right_src_box : &left_src_box;
             const auto left_copy_state =
                 mirror_live_capture ? D3D12_RESOURCE_STATE_RENDER_TARGET : left_source_state;
-            D3D12_BOX packed_right_src_box{
-                .left = left_width,
-                .top = 0,
-                .front = 0,
-                .right = left_width * 2,
-                .bottom = left_height,
-                .back = 1
-            };
             ID3D12Resource* const right_copy_source =
-                (freeze_mirror || packed_right_half) ? left_source.Get() : right_source.Get();
+                freeze_mirror ? left_source.Get() : right_source.Get();
             D3D12_BOX* const right_copy_box =
-                freeze_mirror ? &left_src_box : (packed_right_half ? &packed_right_src_box : &right_src_box);
+                freeze_mirror ? &left_src_box : &right_src_box;
             const auto right_copy_state =
-                (freeze_mirror || packed_right_half) ? left_source_state : D3D12_RESOURCE_STATE_RENDER_TARGET;
+                freeze_mirror ? left_source_state : D3D12_RESOURCE_STATE_RENDER_TARGET;
             commands.copy_region_stereo(
                 left_copy_source, right_copy_source, render_target,
                 left_copy_box, right_copy_box,

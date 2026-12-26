@@ -88,7 +88,8 @@ public:
     enum HORIZONTAL_PROJECTION_OVERRIDE : int32_t {
         HORIZONTAL_DEFAULT,
         HORIZONTAL_SYMMETRIC,
-        HORIZONTAL_MIRROR
+        HORIZONTAL_MIRROR,
+        HORIZONTAL_CANTED
     };
 
     enum VERTICAL_PROJECTION_OVERRIDE : int32_t {
@@ -699,6 +700,10 @@ public:
 
     bool is_native_stereo_fix_mirror_frozen_ui_enabled() const {
         return m_native_stereo_fix_mirror_frozen_ui->value();
+    }
+
+    bool is_native_stereo_fix_share_distance_field_enabled() const {
+        return m_native_stereo_fix_share_distance_field->value();
     }
 
     bool is_native_stereo_fix_texture_array_submit_enabled() const;
@@ -1426,6 +1431,7 @@ private:
         "Raw / default",
         "Symmetrical",
         "Mirrored",
+        "Canted",
     };
 
     static const inline std::vector<std::string> s_vertical_projection_override_names{
@@ -1626,6 +1632,7 @@ private:
     const ModToggle::Ptr m_native_stereo_fix{ ModToggle::create(generate_name("NativeStereoFix"), false) };
     const ModToggle::Ptr m_native_stereo_fix_same_pass{ ModToggle::create(generate_name("NativeStereoFixSamePass"), true) };
     const ModToggle::Ptr m_native_stereo_fix_mirror_frozen_ui{ ModToggle::create(generate_name("NativeStereoFixMirrorFrozenUI"), true) };
+    const ModToggle::Ptr m_native_stereo_fix_share_distance_field{ ModToggle::create(generate_name("NativeStereoFixShareDistanceField"), false) };
     const ModToggle::Ptr m_native_stereo_fix_preserve_secondary_pass{ ModToggle::create(generate_name("NativeStereoFixPreserveSecondaryPass"), true) };
     const ModToggle::Ptr m_native_stereo_fix_texture_array_submit{ ModToggle::create(generate_name("NativeStereoFixTextureArraySubmit"), false) };
     const ModToggle::Ptr m_native_stereo_fix_async_openxr_wait{ ModToggle::create(generate_name("NativeStereoFixAsyncOpenXRWait"), false) };
@@ -1957,6 +1964,7 @@ public:
             *m_native_stereo_fix,
             *m_native_stereo_fix_same_pass,
             *m_native_stereo_fix_mirror_frozen_ui,
+            *m_native_stereo_fix_share_distance_field,
             *m_native_stereo_fix_preserve_secondary_pass,
             *m_native_stereo_fix_texture_array_submit,
             *m_native_stereo_fix_async_openxr_wait,

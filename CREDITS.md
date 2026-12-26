@@ -22,8 +22,21 @@ This repository is an unofficial community fork. It keeps the original upstream 
   - https://github.com/Indath
   - Fork: https://github.com/Indath/UEVR (branch `ue57performance`)
   - Silver Palace (`SilverPalaceClient-Win64-Shipping`) compatibility fixes, the Native Stereo Fix
-    frozen-frame mirror for 2D UI screens, the OpenXR pose-prediction display-time alignment, build
-    helper scripts, and the diagnostic write-up in `docs/silver-palace-left-eye-freeze.md`.
+    frozen-frame mirror for 2D UI screens, the OpenXR pose-prediction display-time alignment, the right-eye
+    shadow/Lumen distance-field fix integration, build helper scripts, and the diagnostic write-up in
+    `docs/silver-palace-left-eye-freeze.md`.
+
+## Ported fixes from Remleo/UEVR
+
+- **Remleo** — [Remleo/UEVR](https://github.com/Remleo/UEVR)
+  - **Share Distance Field Between Eyes** (`VR_NativeStereoFixShareDistanceField`), commit `28a6d325`:
+    fixes Lumen lighting/shadows differing between eyes when each eye renders as a separate view family
+    (the right eye's persistent global distance field never heard about scene changes). Ported with CMake
+    integration, the UI toggle, and the Silver Palace profile default enabled.
+  - **Canted horizontal projection** (`Horizontal Projection: Canted`), commit `82fa0311` and follow-up:
+    yaws each eye onto the middle of its own field with a symmetric projection to avoid asymmetric-projection
+    shading differences on some titles. Kept as an available projection option (not needed for the Silver
+    Palace shadow fix).
 
 ## UEVR-MCP integration
 
