@@ -23494,6 +23494,7 @@ struct SceneViewExtensionAnalyzer {
     static inline std::recursive_mutex vtable_mutex{};
     static inline std::unordered_map<sdk::FRHICommandBase_New*, void**> original_vtables{};
     static inline std::unordered_map<sdk::FRHICommandBase_New*, uint32_t> cmd_frame_counts{};
+    static inline std::unordered_map<sdk::FRHICommandBase_New*, std::chrono::steady_clock::time_point> cmd_hook_installed_at{};
 
     // Meant to be called after analysis has been completed
     static void setup_view_extension_hook() {
@@ -23628,6 +23629,7 @@ struct SceneViewExtensionAnalyzer {
         *(void**)cmd = original_vtable;
         original_vtables.erase(cmd);
         cmd_frame_counts.erase(cmd);
+        cmd_hook_installed_at.erase(cmd);
 
         RHIThreadWorker::get().execute();
 
@@ -23723,6 +23725,24 @@ struct SceneViewExtensionAnalyzer {
         cmd_frame_counts[last_command] = frame_count;
 
         if (original_vtables.contains(last_command) || *(void**)last_command == new_vtable.data()) {
+            if (is_silver_palace_executable() && original_vtables.contains(last_command)) {
+                const auto installed = cmd_hook_installed_at.find(last_command);
+                if (installed != cmd_hook_installed_at.end() &&
+                    std::chrono::steady_clock::now() - installed->second > std::chrono::milliseconds(100))
+                {
+                    *(void**)last_command = original_vtables[last_command];
+                    original_vtables.erase(last_command);
+                    cmd_frame_counts.erase(last_command);
+                    cmd_hook_installed_at.erase(installed);
+                    SPDLOG_WARNING_EVERY_N_SEC(
+                        2,
+                        "[SilverPalace][RHI] Restored stale unconsumed command vtable candidate={:x}; falling back to render-thread poses",
+                        reinterpret_cast<uintptr_t>(last_command));
+                    runtime->enqueue_render_poses(frame_count);
+                    return;
+                }
+            }
+
             if (is_silver_palace_executable() && same_frame_duplicate) {
                 // Silver Palace's Native Stereo Fix renders the primary/secondary families from
                 // two view-family callbacks in the same engine frame. Both callbacks target the
@@ -23756,6 +23776,7 @@ struct SceneViewExtensionAnalyzer {
         }
 
         original_vtables[last_command] = *(void***)last_command;
+        cmd_hook_installed_at[last_command] = std::chrono::steady_clock::now();
         *(void***)last_command = (void**)new_vtable.data();
     }
 
@@ -29445,6 +29466,14 @@ FFakeStereoRenderingHook::get_native_stereo_frame_packet_for_submit(int32_t rend
             m_native_frame_diagnostics.record(token, *observation);
         }
     };
+    const auto mark_stale_activity = [&]() {
+        const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        m_native_stereo_stale_activity_ns.store(now_ns, std::memory_order_release);
+    };
+    const auto clear_stale_activity = [&]() {
+        m_native_stereo_stale_activity_ns.store(0, std::memory_order_release);
+    };
     const auto vr = VR::get();
     if (vr == nullptr || !vr->is_native_stereo_fix_enabled()) {
         record_outcome(frame_diag::Reason::feature_off);
@@ -29479,8 +29508,10 @@ FFakeStereoRenderingHook::get_native_stereo_frame_packet_for_submit(int32_t rend
         return exe_path && exe_path->find(L"SilverPalaceClient") != std::wstring::npos;
     }();
     const bool silver_palace_pipeline_handoff =
-        is_silver_palace && render_frame_delta >= 0 && render_frame_delta <= 3 &&
-        engine_frame_delta == static_cast<uint32_t>(render_frame_delta);
+        is_silver_palace && (
+            (engine_frame_delta == 1 && render_frame_delta == 1) ||
+            (engine_frame_delta == 2 && (render_frame_delta == 2 || render_frame_delta == 4 || render_frame_delta == 6)) ||
+            (engine_frame_delta == 3 && render_frame_delta == 3));
     const auto consumed_serial = m_native_stereo_consumed_serial.load(std::memory_order_acquire);
     const bool silver_palace_duplicate_present_reuse =
         is_silver_palace && packet->serial == consumed_serial &&
@@ -29524,6 +29555,7 @@ FFakeStereoRenderingHook::get_native_stereo_frame_packet_for_submit(int32_t rend
             engine_frame_delta,
             packet->serial,
             m_native_stereo_consumed_serial.load(std::memory_order_acquire));
+        mark_stale_activity();
         return nullptr;
     }
 
@@ -29543,6 +29575,7 @@ FFakeStereoRenderingHook::get_native_stereo_frame_packet_for_submit(int32_t rend
 
     if (packet->capture_generation == m_native_stereo_rejected_capture_generation.load(std::memory_order_acquire)) {
         record_outcome(frame_diag::Reason::rejected_generation);
+        mark_stale_activity();
         return nullptr;
     }
 
@@ -29567,11 +29600,13 @@ FFakeStereoRenderingHook::get_native_stereo_frame_packet_for_submit(int32_t rend
                 current_capture->generation != packet->capture_generation || current_capture->generation != packet->capture->generation
                     ? frame_diag::Reason::changed_generation : frame_diag::Reason::changed_resource);
         }
+        mark_stale_activity();
         return nullptr;
     }
 
     record_outcome(exact_render_frame ? frame_diag::Reason::exact_frame :
         same_engine_frame_present_grace ? frame_diag::Reason::same_engine_frame : frame_diag::Reason::one_frame_handoff, true);
+    clear_stale_activity();
     return packet;
 }
 
@@ -29780,6 +29815,33 @@ const char* FFakeStereoRenderingHook::get_native_stereo_fix_status_text() const 
 
 bool FFakeStereoRenderingHook::is_native_stereo_fix_operational() const {
     return m_native_stereo_fix_state.load(std::memory_order_acquire) == NativeStereoFixState::Active;
+}
+
+bool FFakeStereoRenderingHook::is_native_stereo_fix_stale_or_transitioning() const {
+    const auto vr = VR::get();
+    if (vr == nullptr || !vr->is_native_stereo_fix_enabled()) {
+        return false;
+    }
+
+    switch (m_native_stereo_fix_state.load(std::memory_order_acquire)) {
+    case NativeStereoFixState::WaitingForHooks:
+    case NativeStereoFixState::WaitingForTarget:
+    case NativeStereoFixState::LearningMainFamily:
+    case NativeStereoFixState::LearningEyePair:
+    case NativeStereoFixState::TransitionHold:
+        return true;
+    default:
+        break;
+    }
+
+    const auto last_stale_ns = m_native_stereo_stale_activity_ns.load(std::memory_order_acquire);
+    if (last_stale_ns <= 0) {
+        return false;
+    }
+
+    const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    return now_ns >= last_stale_ns && now_ns - last_stale_ns <= 3'000'000'000LL;
 }
 
 std::optional<uevr::dune_menu::Observation> FFakeStereoRenderingHook::get_dune_openvr_menu_observation() {
@@ -30121,6 +30183,12 @@ void FFakeStereoRenderingHook::pre_render_viewfamily_renderthread(ISceneViewExte
             }
 
             if (command_list == nullptr) {
+                vr->get_runtime()->enqueue_render_poses(frame_count + compensation);
+                return;
+            }
+
+            if (is_silver_palace_executable()) {
+                SPDLOG_INFO_ONCE("[SilverPalace][RHI] Skipping speculative Slate command-list vtable hook; using render-thread poses");
                 vr->get_runtime()->enqueue_render_poses(frame_count + compensation);
                 return;
             }

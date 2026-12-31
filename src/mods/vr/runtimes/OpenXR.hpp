@@ -531,6 +531,9 @@ public:
     double last_pose_view_locate_ms{};
     double last_pose_stage_locate_ms{};
     double last_pose_space_locate_ms{};
+    bool pose_tracking_established{};
+    bool pose_tracking_lost{};
+    uint64_t pose_tracking_loss_count{};
     
     Mod::ValueList options{
         *resolution_scale,

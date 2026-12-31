@@ -71,6 +71,14 @@ public:
         return m_hide_game_ui->value();
     }
 
+    void toggle_hide_game_ui() {
+        m_hide_game_ui->toggle();
+    }
+
+    bool get_silver_palace_hide_flight_fx() const {
+        return m_silver_palace_hide_flight_fx->value();
+    }
+
 private:
     // Cached data for imgui VR overlay so we know when we need to update it
     // instead of doing it constantly every frame
@@ -146,6 +154,7 @@ private:
     const ModToggle::Ptr m_ui_follows_view{ ModToggle::create("UI_FollowView", false) };
     const ModSlider::Ptr m_ui_invert_alpha{ ModSlider::create("UI_InvertAlpha", 0.0f, 1.0f, 0.01f) };
     const ModToggle::Ptr m_hide_game_ui{ ModToggle::create("UI_HideGameUI", false) };
+    const ModToggle::Ptr m_silver_palace_hide_flight_fx{ ModToggle::create("UI_SilverPalaceHideFlightFx", true) };
 
     const ModSlider::Ptr m_framework_distance{ ModSlider::create("UI_Framework_Distance", 0.5f, 10.0f, 1.75f) };
     const ModSlider::Ptr m_framework_size{ ModSlider::create("UI_Framework_Size", 0.5f, 10.0f, 2.0f) };
@@ -167,6 +176,7 @@ public:
             *m_ui_follows_view,
             *m_ui_invert_alpha,
             *m_hide_game_ui,
+            *m_silver_palace_hide_flight_fx,
             *m_framework_distance,
             *m_framework_size,
             *m_framework_ui_follows_view,

@@ -150,6 +150,25 @@ bool is_stalker2_openxr_frame_loop_guarded() {
     return result;
 }
 
+bool is_silver_palace_openxr_frame_loop_guarded() {
+    static const bool result = []() {
+        const auto exe_path = utility::get_module_pathw(utility::get_executable());
+        return exe_path && exe_path->find(L"SilverPalaceClient") != std::wstring::npos;
+    }();
+
+    return result;
+}
+
+bool is_silver_palace_native_stereo_stale_or_transitioning() {
+    const auto vr = VR::get();
+    if (vr == nullptr) {
+        return false;
+    }
+
+    const auto& fake_stereo = vr->get_fake_stereo_hook();
+    return fake_stereo != nullptr && fake_stereo->is_native_stereo_fix_stale_or_transitioning();
+}
+
 bool is_everspace2_executable() {
     static const bool result = []() {
         const auto exe_path = utility::get_module_pathw(utility::get_executable());
@@ -947,6 +966,25 @@ bool OpenXR::recover_focused_stale_frame_loop(const char* caller) {
         SPDLOG_INFO_EVERY_N_SEC(
             2,
             "[Stalker2][OpenXR] Preserving stale synchronized frame for imminent D3D12 submit wait_age={}ms begin_age={}ms end_age={}ms recoveries={}",
+            wait_age_ms,
+            begin_age_ms,
+            end_age_ms,
+            this->focused_frame_loop_recovery_count);
+        return false;
+    }
+
+    if (!this->frame_began &&
+        is_silver_palace_openxr_frame_loop_guarded() &&
+        caller != nullptr &&
+        std::string_view{caller} == "runtime_fix_frame" &&
+        wait_age_ms < std::chrono::duration_cast<std::chrono::milliseconds>(
+            FOCUSED_FRAME_LOOP_STALE_RECOVERY_AGE).count() &&
+        is_silver_palace_native_stereo_stale_or_transitioning())
+    {
+        SPDLOG_INFO_EVERY_N_SEC(
+            2,
+            "[SilverPalace][OpenXR] Preserving stale synchronized frame while NativeStereoFix is stale/transitioning "
+            "wait_age={}ms begin_age={}ms end_age={}ms recoveries={}",
             wait_age_ms,
             begin_age_ms,
             end_age_ms,
@@ -1820,6 +1858,49 @@ VRRuntime::Error OpenXR::update_poses(bool from_view_extensions, uint32_t frame_
         } else {
             log_pose_validation_failure(this, "view space location missing required valid/tracked bits", frame_count, display_time);
         }
+    }
+
+    if (this->session_state == XR_SESSION_STATE_FOCUSED && this->got_first_valid_poses) {
+        constexpr auto full_view_tracking =
+            XR_VIEW_STATE_POSITION_VALID_BIT | XR_VIEW_STATE_ORIENTATION_VALID_BIT |
+            XR_VIEW_STATE_POSITION_TRACKED_BIT | XR_VIEW_STATE_ORIENTATION_TRACKED_BIT;
+        constexpr auto full_location_tracking =
+            XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT |
+            XR_SPACE_LOCATION_POSITION_TRACKED_BIT | XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT;
+        const auto hmd_fully_tracked =
+            (this->view_state.viewStateFlags & full_view_tracking) == full_view_tracking &&
+            (this->stage_view_state.viewStateFlags & full_view_tracking) == full_view_tracking &&
+            (this->view_space_location.locationFlags & full_location_tracking) == full_location_tracking;
+
+        if (hmd_fully_tracked) {
+            if (this->pose_tracking_lost) {
+                this->pose_tracking_lost = false;
+                spdlog::info(
+                    "[OpenXR][tracking] HMD tracking restored: frame_count={} display_time={} session={} view_flags={} stage_view_flags={} view_space_flags={} losses={}",
+                    frame_count,
+                    display_time,
+                    this->get_session_state_string(this->session_state),
+                    format_view_state_flags(this->view_state.viewStateFlags),
+                    format_view_state_flags(this->stage_view_state.viewStateFlags),
+                    format_space_location_flags(this->view_space_location.locationFlags),
+                    this->pose_tracking_loss_count);
+            }
+            this->pose_tracking_established = true;
+        } else if (this->pose_tracking_established && !this->pose_tracking_lost) {
+            this->pose_tracking_lost = true;
+            ++this->pose_tracking_loss_count;
+            spdlog::warn(
+                "[OpenXR][tracking] HMD tracking lost: frame_count={} display_time={} session={} view_flags={} stage_view_flags={} view_space_flags={} losses={}",
+                frame_count,
+                display_time,
+                this->get_session_state_string(this->session_state),
+                format_view_state_flags(this->view_state.viewStateFlags),
+                format_view_state_flags(this->stage_view_state.viewStateFlags),
+                format_space_location_flags(this->view_space_location.locationFlags),
+                this->pose_tracking_loss_count);
+        }
+    } else if (this->session_state != XR_SESSION_STATE_FOCUSED) {
+        this->pose_tracking_lost = false;
     }
 
     if (!this->got_first_poses) {

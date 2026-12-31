@@ -245,6 +245,12 @@ void OverlayComponent::on_draw_ui() {
         m_ui_follows_view->draw("UI Follows View");
         m_ui_invert_alpha->draw("UI Invert Alpha");
         m_hide_game_ui->draw("Hide Game UI (VR/2D)");
+        if (VR::get()->is_silver_palace_game()) {
+            m_silver_palace_hide_flight_fx->draw("Hide Silver Palace Flight Screen FX");
+            if (m_silver_palace_hide_flight_fx->value()) {
+                ImGui::TextWrapped("Silver Palace only: hides the UMG_Ride_FlyingHorse_C blue screen-edge/wing/wind flight VFX layer while keeping the flying stamina bar. Toggleable live.");
+            }
+        }
 
         m_framework_distance->draw("Framework Distance");
         m_framework_size->draw("Framework Size");

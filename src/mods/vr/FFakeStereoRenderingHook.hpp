@@ -1216,6 +1216,7 @@ public:
     }
     const char* get_native_stereo_fix_status_text() const;
     bool is_native_stereo_fix_operational() const;
+    bool is_native_stereo_fix_stale_or_transitioning() const;
     bool has_rdg_render_texture_input() const noexcept {
         return m_render_texture_command_input.load(std::memory_order_acquire) != uevr::paradoxdrive_rhi::Input::LegacyRHI;
     }
@@ -1623,6 +1624,7 @@ private:
     std::atomic_bool m_stalker2_native_experiment{};
     std::atomic<uint64_t> m_native_stereo_packet_serial{};
     std::atomic<uint64_t> m_native_stereo_consumed_serial{};
+    mutable std::atomic<int64_t> m_native_stereo_stale_activity_ns{0};
     std::atomic<uint64_t> m_native_stereo_rejected_capture_generation{};
     mutable uevr::native_frame::Recorder<> m_native_frame_diagnostics{};
     std::atomic<uint64_t> m_native_stereo_ue57_capability_failure_generation{};

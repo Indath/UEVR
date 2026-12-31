@@ -40,6 +40,8 @@
 #include <sdk/UFunction.hpp>
 #include <sdk/FBoolProperty.hpp>
 #include <sdk/FStructProperty.hpp>
+#include <sdk/FArrayProperty.hpp>
+#include <cstring>
 #include <sdk/TArray.hpp>
 #include <sdk/UObjectArray.hpp>
 #include <sdk/Utility.hpp>
@@ -67,11 +69,16 @@
 namespace {
 bool is_stalker2_executable_cached();
 bool is_dune_awakening_executable_cached();
+bool is_silver_palace_executable_cached();
 }
 
 std::shared_ptr<VR>& VR::get() {
     //static std::shared_ptr<VR> instance = std::make_shared<VR>();
     return g_framework->vr();
+}
+
+bool VR::is_silver_palace_game() const {
+    return is_silver_palace_executable_cached();
 }
 
 VR::~VR() {
@@ -319,6 +326,15 @@ bool is_everspace2_executable_cached() {
     }();
 
     return is_everspace2;
+}
+
+bool is_silver_palace_executable_cached() {
+    static const bool is_silver_palace = []() {
+        const auto exe_path = utility::get_module_pathw(utility::get_executable());
+        return exe_path && uevr::games::is_silver_palace_executable_path(*exe_path);
+    }();
+
+    return is_silver_palace;
 }
 
 bool is_directive8020_executable_cached() {
@@ -1569,6 +1585,263 @@ bool remove_everspace2_cinematic_bars(sdk::UObject* hud) try {
 
     (*top)->process_event(top_function, nullptr);
     (*bottom)->process_event(bottom_function, nullptr);
+    return true;
+} catch (...) {
+    return false;
+}
+
+bool is_silver_palace_canvas_widget(sdk::UObject* object, std::wstring_view expected_name) try {
+    if (!is_live_uobject_identity(object) || object->get_name_safe() != expected_name) {
+        return false;
+    }
+
+    const auto klass = object->get_class();
+    return klass != nullptr && klass->get_full_name() == L"Class /Script/UMG.CanvasPanel";
+} catch (...) {
+    return false;
+}
+
+std::vector<sdk::UObject*> get_widget_panel_children(sdk::UObject* widget) try {
+    std::vector<sdk::UObject*> result{};
+    if (widget == nullptr || IsBadReadPtr(widget, sizeof(void*))) {
+        return result;
+    }
+
+    const auto klass = widget->get_class();
+    if (klass == nullptr) {
+        return result;
+    }
+
+    const auto prop = klass->find_property(L"Slots");
+    if (prop == nullptr || prop->get_class() == nullptr ||
+        prop->get_class()->get_name().to_string() != L"ArrayProperty") {
+        return result;
+    }
+
+    const auto array_prop = (sdk::FArrayProperty*)prop;
+    const auto inner = array_prop->get_inner();
+    if (inner == nullptr || inner->get_class() == nullptr) {
+        return result;
+    }
+
+    const auto inner_type = inner->get_class()->get_name().to_string();
+    if (inner_type != L"ObjectProperty" && inner_type != L"InterfaceProperty") {
+        return result;
+    }
+
+    const auto slots = prop->get_data<sdk::TArray<sdk::UObject*>>(widget);
+    if (slots == nullptr || slots->data == nullptr || slots->count <= 0) {
+        return result;
+    }
+
+    const auto count = std::min<int32_t>(slots->count, 512);
+    for (int32_t i = 0; i < count; ++i) {
+        const auto slot = (*slots)[i];
+        if (slot == nullptr || IsBadReadPtr(slot, sizeof(void*))) {
+            continue;
+        }
+
+        const auto content = read_object_property(slot, L"Content");
+        if (content.has_value() && *content != nullptr) {
+            result.push_back(*content);
+        }
+    }
+
+    return result;
+} catch (...) {
+    return {};
+}
+
+std::optional<sdk::UObject*> find_widget_in_panel_tree(sdk::UObject* root, std::wstring_view expected_name) try {
+    if (root == nullptr || IsBadReadPtr(root, sizeof(void*))) {
+        return std::nullopt;
+    }
+
+    std::vector<sdk::UObject*> queue{root};
+    std::vector<sdk::UObject*> visited{};
+    size_t head = 0;
+
+    while (head < queue.size() && visited.size() < 512) {
+        const auto current = queue[head++];
+        if (current == nullptr || IsBadReadPtr(current, sizeof(void*))) {
+            continue;
+        }
+
+        if (std::find(visited.begin(), visited.end(), current) != visited.end()) {
+            continue;
+        }
+
+        visited.push_back(current);
+        if (current->get_name_safe() == expected_name) {
+            return current;
+        }
+
+        for (auto child : get_widget_panel_children(current)) {
+            if (child != nullptr) {
+                queue.push_back(child);
+            }
+        }
+    }
+
+    return std::nullopt;
+} catch (...) {
+    return std::nullopt;
+}
+
+constexpr int32_t kSilverPalaceCanvasSlotLayoutCapacity = 96;
+
+bool capture_canvas_slot_state(sdk::UObject* widget, void*& parent_out, std::array<uint8_t, kSilverPalaceCanvasSlotLayoutCapacity>& bytes, int32_t& size_out) try {
+    parent_out = nullptr;
+    size_out = 0;
+    bytes.fill(0);
+
+    if (!is_live_uobject_identity(widget)) {
+        return false;
+    }
+
+    const auto slot = read_object_property(widget, L"Slot");
+    if (!slot.has_value() || *slot == nullptr || !is_live_uobject_identity(*slot)) {
+        return false;
+    }
+
+    const auto slot_class = (*slot)->get_class();
+    if (slot_class == nullptr) {
+        return false;
+    }
+
+    const auto layout_prop = slot_class->find_property(L"LayoutData");
+    const auto zorder_prop = slot_class->find_property(L"ZOrder");
+    if (layout_prop == nullptr || zorder_prop == nullptr) {
+        return false;
+    }
+
+    const auto start = (int32_t)layout_prop->get_offset();
+    const auto end = (int32_t)zorder_prop->get_offset() + (int32_t)sizeof(int32_t);
+    if (start < 0 || end <= start || end - start > (int32_t)bytes.size()) {
+        return false;
+    }
+
+    const auto parent = read_object_property(*slot, L"Parent");
+    if (!parent.has_value() || *parent == nullptr) {
+        return false;
+    }
+
+    std::memcpy(bytes.data(), (uint8_t*)(*slot) + start, (size_t)(end - start));
+    size_out = end - start;
+    parent_out = *parent;
+    return true;
+} catch (...) {
+    return false;
+}
+
+bool restore_canvas_slot_child(sdk::UObject* parent, sdk::UObject* child, const std::array<uint8_t, kSilverPalaceCanvasSlotLayoutCapacity>& bytes, int32_t size) try {
+    if (parent == nullptr || child == nullptr ||
+        !is_live_uobject_identity(parent) || !is_live_uobject_identity(child)) {
+        return false;
+    }
+
+    const auto existing_slot = read_object_property(child, L"Slot");
+    if (existing_slot.has_value() && *existing_slot != nullptr) {
+        return true;
+    }
+
+    const auto parent_class = parent->get_class();
+    if (parent_class == nullptr) {
+        return false;
+    }
+
+    const auto add_function = parent_class->find_function(L"AddChildToCanvas");
+    if (add_function == nullptr ||
+        add_function->get_full_name() != L"Function /Script/UMG.CanvasPanel.AddChildToCanvas") {
+        return false;
+    }
+
+    struct AddChildToCanvasParams {
+        sdk::UObject* content{nullptr};
+        sdk::UObject* return_value{nullptr};
+    } params{child, nullptr};
+
+    parent->process_event(add_function, &params);
+    const auto slot = params.return_value;
+    if (slot == nullptr || !is_live_uobject_identity(slot)) {
+        return false;
+    }
+
+    const auto slot_class = slot->get_class();
+    if (slot_class == nullptr) {
+        return false;
+    }
+
+    const auto layout_prop = slot_class->find_property(L"LayoutData");
+    const auto zorder_prop = slot_class->find_property(L"ZOrder");
+    if (layout_prop == nullptr || zorder_prop == nullptr) {
+        return false;
+    }
+
+    const auto start = (int32_t)layout_prop->get_offset();
+    const auto end = (int32_t)zorder_prop->get_offset() + (int32_t)sizeof(int32_t);
+    if (start < 0 || end <= start || end - start != size) {
+        return false;
+    }
+
+    std::memcpy((uint8_t*)slot + start, bytes.data(), (size_t)size);
+    return true;
+} catch (...) {
+    return false;
+}
+
+bool detach_silver_palace_canvas_child(sdk::UObject* widget) try {
+    if (!is_live_uobject_identity(widget)) {
+        return false;
+    }
+
+    const auto klass = widget->get_class();
+    if (klass == nullptr) {
+        return false;
+    }
+
+    const auto remove_function = klass->find_function(L"RemoveFromParent");
+    if (remove_function == nullptr ||
+        remove_function->get_full_name() != L"Function /Script/UMG.Widget.RemoveFromParent") {
+        return false;
+    }
+
+    widget->process_event(remove_function, nullptr);
+    return true;
+} catch (...) {
+    return false;
+}
+
+bool resolve_silver_palace_flight_fx(sdk::UObject* widget, sdk::UObject*& background, sdk::UObject*& vx_screen) try {
+    background = nullptr;
+    vx_screen = nullptr;
+
+    if (!is_live_uobject_identity(widget)) {
+        return false;
+    }
+
+    const auto bg = read_object_property(widget, L"CanvasPanel_Bg");
+    if (!bg.has_value() || !is_silver_palace_canvas_widget(*bg, L"CanvasPanel_Bg")) {
+        return false;
+    }
+
+    const auto widget_tree = read_object_property(widget, L"WidgetTree");
+    if (!widget_tree.has_value()) {
+        return false;
+    }
+
+    const auto root_widget = read_object_property(*widget_tree, L"RootWidget");
+    if (!root_widget.has_value()) {
+        return false;
+    }
+
+    const auto vx = find_widget_in_panel_tree(*root_widget, L"Vx_Screen");
+    if (!vx.has_value() || !is_silver_palace_canvas_widget(*vx, L"Vx_Screen")) {
+        return false;
+    }
+
+    background = *bg;
+    vx_screen = *vx;
     return true;
 } catch (...) {
     return false;
@@ -3936,6 +4209,30 @@ void VR::update_imgui_state_from_xinput_state(XINPUT_STATE& state, bool is_vr_co
         is_using_this_controller = false;
     }
 
+    // L3 + B to toggle hiding the game/Slate UI.
+    if (is_gamepad) {
+        constexpr WORD hide_ui_chord_mask = XINPUT_GAMEPAD_LEFT_THUMB | XINPUT_GAMEPAD_B;
+        const bool hide_ui_chord_down = (state.Gamepad.wButtons & hide_ui_chord_mask) == hide_ui_chord_mask;
+        if (hide_ui_chord_down) {
+            if (!m_xinput_context.hide_game_ui_chord_held) {
+                const auto now = std::chrono::steady_clock::now();
+                if (m_xinput_context.last_hide_game_ui_chord_toggle.time_since_epoch().count() == 0 ||
+                    now - m_xinput_context.last_hide_game_ui_chord_toggle >= std::chrono::milliseconds(250)) {
+                    m_xinput_context.last_hide_game_ui_chord_toggle = now;
+                    m_overlay_component.toggle_hide_game_ui();
+                    spdlog::info(
+                        "[VR] Toggled Hide Game UI via L3+B gamepad chord ({})",
+                        m_overlay_component.get_hide_game_ui() ? "on" : "off");
+                }
+            }
+
+            m_xinput_context.hide_game_ui_chord_held = true;
+            state.Gamepad.wButtons &= ~hide_ui_chord_mask;
+        } else {
+            m_xinput_context.hide_game_ui_chord_held = false;
+        }
+    }
+
     // L3 + R3 to open the menu
     if ((state.Gamepad.wButtons & XINPUT_GAMEPAD_LEFT_THUMB) != 0 && (state.Gamepad.wButtons & XINPUT_GAMEPAD_RIGHT_THUMB) != 0) {
         if (!FrameworkConfig::get()->is_enable_l3_r3_toggle()) {
@@ -4973,6 +5270,7 @@ void VR::on_pre_engine_tick(sdk::UGameEngine* engine, float delta) {
     uevr::swgr_panini::update(m_compatibility_swgr_disable_panini->value(),
         m_compatibility_swgr_panini_component->value(), is_hmd_active() && !m_disable_vr);
     update_everspace2_cinematic_bars(engine);
+    update_silver_palace_flight_fx(engine);
 
     update_statistics_overlay(engine);
     update_game_fov();
@@ -5893,6 +6191,298 @@ void VR::update_everspace2_cinematic_bars(sdk::UGameEngine* engine) {
     if (state.scan_cursor == 0) {
         state.scan_cursor = object_count;
         state.next_scan = now + std::chrono::milliseconds(500);
+    }
+}
+
+void VR::update_silver_palace_flight_fx(sdk::UGameEngine* engine) {
+    (void)engine;
+
+    auto& state = m_silver_palace_flight_fx;
+    const bool enabled =
+        is_silver_palace_executable_cached() &&
+        m_overlay_component.get_silver_palace_hide_flight_fx();
+
+    if (!enabled) {
+        if (state.was_enabled) {
+            uint32_t restored_children = 0;
+            for (const auto& entry : state.entries) {
+                for (const auto& child : entry.children) {
+                    if (restore_canvas_slot_child(
+                            (sdk::UObject*)child.parent,
+                            (sdk::UObject*)child.widget,
+                            child.layout,
+                            child.layout_size)) {
+                        ++restored_children;
+                    }
+                }
+            }
+
+            if (!state.entries.empty()) {
+                SPDLOG_INFO(
+                    "[SilverPalace][FlightFx] Restored {} flight VFX child widget(s) across {} instance(s)",
+                    restored_children,
+                    state.entries.size());
+            }
+
+            state = {};
+        }
+        return;
+    }
+
+    if (!state.was_enabled) {
+        state = {};
+        state.was_enabled = true;
+        SPDLOG_INFO("[SilverPalace][FlightFx] Option enabled; waiting for UMG_Ride_FlyingHorse_C");
+    }
+
+    const auto objects = sdk::FUObjectArray::get();
+    if (objects == nullptr) {
+        return;
+    }
+
+    const auto hide_panel_children = [&](sdk::UObject* panel, std::vector<SilverPalaceFlightFxChild>& records) -> bool {
+        const auto children = get_widget_panel_children(panel);
+        if (children.empty()) {
+            return true;
+        }
+
+        std::vector<SilverPalaceFlightFxChild> pending{};
+        pending.reserve(children.size());
+
+        for (auto child : children) {
+            if (child == nullptr) {
+                return false;
+            }
+
+            SilverPalaceFlightFxChild record{};
+            const auto existing = std::find_if(records.begin(), records.end(), [child](const auto& r) {
+                return r.widget == child;
+            });
+
+            if (existing != records.end()) {
+                record = *existing;
+                void* parent = nullptr;
+                std::array<uint8_t, kSilverPalaceCanvasSlotLayoutCapacity> layout{};
+                int32_t layout_size = 0;
+                if (capture_canvas_slot_state(child, parent, layout, layout_size)) {
+                    record.parent = parent;
+                    record.layout = layout;
+                    record.layout_size = layout_size;
+                }
+            } else {
+                void* parent = nullptr;
+                std::array<uint8_t, kSilverPalaceCanvasSlotLayoutCapacity> layout{};
+                int32_t layout_size = 0;
+                if (!capture_canvas_slot_state(child, parent, layout, layout_size)) {
+                    return false;
+                }
+
+                const auto index = (int32_t)child->get_internal_index();
+                const auto item = index >= 0 && index < objects->get_object_count()
+                    ? objects->get_object(index)
+                    : nullptr;
+
+                record.widget = child;
+                record.index = index;
+                record.serial = item != nullptr ? item->get_serial_number() : 0;
+                record.parent = parent;
+                record.layout = layout;
+                record.layout_size = layout_size;
+            }
+
+            pending.push_back(record);
+        }
+
+        std::vector<SilverPalaceFlightFxChild> detached{};
+        detached.reserve(children.size());
+
+        for (size_t i = 0; i < children.size(); ++i) {
+            if (!detach_silver_palace_canvas_child(children[i])) {
+                for (const auto& d : detached) {
+                    restore_canvas_slot_child(
+                        (sdk::UObject*)d.parent,
+                        (sdk::UObject*)d.widget,
+                        d.layout,
+                        d.layout_size);
+                }
+                return false;
+            }
+
+            detached.push_back(pending[i]);
+        }
+
+        for (const auto& d : detached) {
+            const auto existing = std::find_if(records.begin(), records.end(), [&d](const auto& r) {
+                return r.widget == d.widget;
+            });
+            if (existing != records.end()) {
+                *existing = d;
+            } else {
+                records.push_back(d);
+            }
+        }
+
+        return true;
+    };
+
+    // Re-hide any children the game may have re-added to tracked panels.
+    for (auto it = state.entries.begin(); it != state.entries.end();) {
+        auto widget = (sdk::UObject*)it->widget;
+        auto background = (sdk::UObject*)it->background;
+        auto vx_screen = (sdk::UObject*)it->vx_screen;
+        if (widget == nullptr || !is_live_uobject_identity(widget, it->index, it->serial) ||
+            !is_silver_palace_canvas_widget(background, L"CanvasPanel_Bg") ||
+            !is_silver_palace_canvas_widget(vx_screen, L"Vx_Screen")) {
+            it = state.entries.erase(it);
+            continue;
+        }
+
+        if (!get_widget_panel_children(background).empty()) {
+            hide_panel_children(background, it->children);
+        }
+        if (!get_widget_panel_children(vx_screen).empty()) {
+            hide_panel_children(vx_screen, it->children);
+        }
+        ++it;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    if (state.widget_class == nullptr) {
+        if (state.next_class_lookup != std::chrono::steady_clock::time_point{} &&
+            now < state.next_class_lookup) {
+            return;
+        }
+
+        state.next_class_lookup = now + std::chrono::seconds(2);
+        state.widget_class = sdk::find_uobject<sdk::UClass>(
+            L"WidgetBlueprintGeneratedClass /Game/UI/Common/UIBP_P/CommonSubModule/SubModule_UIController/Ride/UMG_Ride_FlyingHorse.UMG_Ride_FlyingHorse_C",
+            true);
+        if (state.widget_class == nullptr) {
+            return;
+        }
+
+        state.scan_cursor = -1;
+    }
+
+    const auto widget_class = (sdk::UClass*)state.widget_class;
+    const auto object_count = objects->get_object_count();
+    const auto try_hide_widget = [&](sdk::UObject* object, int32_t index, int32_t serial) {
+        if (object == nullptr || object->get_class() != widget_class) {
+            return false;
+        }
+
+        if (object == widget_class->get_class_default_object() ||
+            !is_live_uobject_identity(object, index, serial)) {
+            return false;
+        }
+
+        for (const auto& entry : state.entries) {
+            if (entry.index == index && entry.serial == serial) {
+                return false;
+            }
+        }
+
+        sdk::UObject* background = nullptr;
+        sdk::UObject* vx_screen = nullptr;
+        if (!resolve_silver_palace_flight_fx(object, background, vx_screen)) {
+            if (!state.invalid_layout_logged) {
+                SPDLOG_WARN(
+                    "[SilverPalace][FlightFx] Exact UMG_Ride_FlyingHorse_C CanvasPanel_Bg/Vx_Screen layout validation failed; leaving flight UI unchanged");
+                state.invalid_layout_logged = true;
+            }
+            return false;
+        }
+
+        std::vector<SilverPalaceFlightFxChild> children{};
+        const bool hidden_background = hide_panel_children(background, children);
+        const bool hidden_vx_screen = hidden_background ? hide_panel_children(vx_screen, children) : false;
+        if (!hidden_background || !hidden_vx_screen || children.empty()) {
+            for (const auto& child : children) {
+                restore_canvas_slot_child(
+                    (sdk::UObject*)child.parent,
+                    (sdk::UObject*)child.widget,
+                    child.layout,
+                    child.layout_size);
+            }
+            if (!state.invalid_layout_logged) {
+                SPDLOG_WARN(
+                    "[SilverPalace][FlightFx] Could not detach CanvasPanel_Bg/Vx_Screen VFX children; leaving flight UI unchanged");
+                state.invalid_layout_logged = true;
+            }
+            return false;
+        }
+
+        SilverPalaceFlightFxEntry entry{};
+        entry.widget = object;
+        entry.index = index;
+        entry.serial = serial;
+        entry.background = background;
+        entry.vx_screen = vx_screen;
+        entry.children = std::move(children);
+        const auto child_count = entry.children.size();
+        state.entries.push_back(std::move(entry));
+
+        SPDLOG_INFO(
+            "[SilverPalace][FlightFx] Detached {} VFX child widget(s) from CanvasPanel_Bg/Vx_Screen on {} instance={} index={} serial={}",
+            child_count,
+            get_log_object_name(object),
+            state.entries.size(),
+            index,
+            serial);
+        return true;
+    };
+
+    bool hidden_any = false;
+
+    // UObjectHook already maintains this exact class set in normal Silver Palace runs.
+    // Use it first so enabling the option in-game reacts immediately.
+    if (const auto object_hook = UObjectHook::get();
+        object_hook != nullptr && object_hook->is_fully_hooked() && !object_hook->is_disabled()) {
+        for (const auto object_base : object_hook->get_objects_by_class(widget_class)) {
+            auto object = (sdk::UObject*)object_base;
+            if (object == nullptr || !object_hook->exists(object)) {
+                continue;
+            }
+
+            const auto index = (int32_t)object->get_internal_index();
+            const auto item = index >= 0 && index < object_count ? objects->get_object(index) : nullptr;
+            if (item != nullptr && try_hide_widget(object, index, item->get_serial_number())) {
+                hidden_any = true;
+            }
+        }
+    }
+
+    if (hidden_any) {
+        state.scan_cursor = -1;
+    }
+
+    if (state.next_scan != std::chrono::steady_clock::time_point{} && now < state.next_scan) {
+        return;
+    }
+
+    // Fail-safe fallback searches newest objects first. Runtime widget instances
+    // live near the end of GUObjectArray, so a live toggle should not wait for
+    // a full ascending sweep. Keep sweeping even when an instance is already
+    // tracked so map loads/recreated widgets are picked up automatically.
+    constexpr int32_t OBJECTS_PER_TICK = 8192;
+    if (state.scan_cursor <= 0 || state.scan_cursor > object_count) {
+        state.scan_cursor = object_count;
+    }
+    const auto scan_start = std::max(0, state.scan_cursor - OBJECTS_PER_TICK);
+
+    for (auto index = state.scan_cursor - 1; index >= scan_start; --index) {
+        const auto item = objects->get_object(index);
+        if (item == nullptr) {
+            continue;
+        }
+
+        try_hide_widget((sdk::UObject*)item->get_object(), index, item->get_serial_number());
+    }
+
+    state.scan_cursor = scan_start;
+    if (state.scan_cursor == 0) {
+        state.scan_cursor = object_count;
+        state.next_scan = now + std::chrono::milliseconds(250);
     }
 }
 
@@ -8331,6 +8921,10 @@ void VR::handle_keybinds() {
     if (m_keybind_toggle_gui->is_key_down_once()) {
         m_enable_gui->toggle();
     }
+
+    if (m_keybind_toggle_hide_game_ui->is_key_down_once()) {
+        m_overlay_component.toggle_hide_game_ui();
+    }
 }
 
 void VR::on_frame() {
@@ -9556,6 +10150,7 @@ void VR::on_draw_sidebar_entry(std::string_view name) {
         if (ImGui::TreeNode("Overlay/Runtime Keys")) {
             m_keybind_toggle_2d_screen->draw("Toggle 2D Screen Mode Key");
             m_keybind_toggle_gui->draw("Toggle In-Game UI Key");
+            m_keybind_toggle_hide_game_ui->draw("Toggle Hide Game UI Key");
             m_keybind_disable_vr->draw("Disable VR Key");
 
             ImGui::TreePop();

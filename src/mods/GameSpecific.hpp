@@ -309,6 +309,14 @@ inline bool is_everspace2_executable_path(std::wstring_view path) {
            lowered == L"es2-win64-shipping.exe";
 }
 
+inline bool is_silver_palace_executable_path(std::wstring_view path) {
+    const auto lowered = lowercase_path(path);
+    const auto separator = lowered.find_last_of(L"/\\");
+    const auto filename = std::wstring_view{lowered}.substr(
+        separator == std::wstring::npos ? 0 : separator + 1);
+    return filename == L"silverpalaceclient-win64-shipping.exe";
+}
+
 inline bool is_the_sinking_city_2_executable_path(std::wstring_view path) {
     const auto lowered = lowercase_path(path);
     return lowered.ends_with(L"\\thesinkingcity2.exe") ||

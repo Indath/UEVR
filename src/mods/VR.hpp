@@ -139,6 +139,7 @@ public:
     static std::shared_ptr<VR>& get();
 
     std::string_view get_name() const override { return "VR"; }
+    bool is_silver_palace_game() const;
 
     std::optional<std::string> clean_initialize();
     std::optional<std::string> on_initialize_d3d_thread() {
@@ -1027,6 +1028,7 @@ private:
     void update_daysgone_gbuffer_compatibility(sdk::UGameEngine* engine);
     void restore_daysgone_gbuffer_cvar();
     void update_everspace2_cinematic_bars(sdk::UGameEngine* engine);
+    void update_silver_palace_flight_fx(sdk::UGameEngine* engine);
     struct HitchSnapshotDumpRequest;
     void record_hitch_snapshot_sample(std::chrono::steady_clock::time_point now);
     void dump_hitch_snapshot(std::chrono::steady_clock::duration tick_gap, const char* suspected_stall);
@@ -1701,6 +1703,7 @@ private:
     bool m_disable_vr{false}; // definitely should not be persistent
 
     const ModKey::Ptr m_keybind_toggle_gui{ ModKey::create(generate_name("ToggleSlateGUIKey")) };
+    const ModKey::Ptr m_keybind_toggle_hide_game_ui{ ModKey::create(generate_name("ToggleHideGameUIKey")) };
     
     const ModString::Ptr m_requested_runtime_name{ ModString::create("Frontend_RequestedRuntime", "unset") };
 
@@ -2008,6 +2011,7 @@ public:
             *m_keybind_toggle_2d_screen,
             *m_keybind_disable_vr,
             *m_keybind_toggle_gui,
+            *m_keybind_toggle_hide_game_ui,
             *m_requested_runtime_name,
             *m_show_fps,
             *m_show_statistics,
@@ -2148,6 +2152,34 @@ private:
         std::chrono::steady_clock::time_point next_scan{};
     } m_everspace2_cinematic_bars{};
 
+    struct SilverPalaceFlightFxChild {
+        void* widget{nullptr};
+        int32_t index{0};
+        int32_t serial{0};
+        void* parent{nullptr};
+        int32_t layout_size{0};
+        std::array<uint8_t, 96> layout{};
+    };
+
+    struct SilverPalaceFlightFxEntry {
+        void* widget{nullptr};
+        int32_t index{0};
+        int32_t serial{0};
+        void* background{nullptr};
+        void* vx_screen{nullptr};
+        std::vector<SilverPalaceFlightFxChild> children{};
+    };
+
+    struct SilverPalaceFlightFxState {
+        void* widget_class{nullptr};
+        std::vector<SilverPalaceFlightFxEntry> entries{};
+        int32_t scan_cursor{0};
+        bool was_enabled{false};
+        bool invalid_layout_logged{false};
+        std::chrono::steady_clock::time_point next_class_lookup{};
+        std::chrono::steady_clock::time_point next_scan{};
+    } m_silver_palace_flight_fx{};
+
     struct {
         bool draw{false};
         bool was_moving_left{false};
@@ -2239,8 +2271,10 @@ private:
 
         bool headlocked_begin_held{false};
         bool menu_longpress_begin_held{false};
+        bool hide_game_ui_chord_held{false};
         std::chrono::steady_clock::time_point headlocked_begin{};
         std::chrono::steady_clock::time_point menu_longpress_begin{};
+        std::chrono::steady_clock::time_point last_hide_game_ui_chord_toggle{};
     } m_xinput_context{};
 
     static std::string actions_json;
